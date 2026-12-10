@@ -12,6 +12,8 @@
 #include <cmath>
 #include <cstring>
 #include <algorithm>
+#include <climits>
+#include <string>
 #include <vector>
 
 #pragma comment(lib, "dwmapi.lib")
@@ -55,6 +57,23 @@ static const char* (*GetExtState)(const char* section, const char* key) = nullpt
 static void (*SetExtState)(const char* section, const char* key, const char* val, bool persist) = nullptr;
 static bool (*AddExtensionsMainMenu)() = nullptr;
 static HWND(*MIDIEditor_GetActive)() = nullptr;
+static void* (*MIDIEditor_GetTake)(HWND midieditor) = nullptr;
+static int (*MIDIEditor_GetMode)(HWND midieditor) = nullptr;
+static bool (*MIDIEditor_OnCommand)(HWND midieditor, int command_id) = nullptr;
+static int (*MIDIEditor_GetSetting_int)(HWND midieditor, const char* setting_desc) = nullptr;
+static int (*GetToggleCommandStateEx)(int section_id, int command_id) = nullptr;
+static void* (*GetMediaItemTake_Item)(void* take) = nullptr;
+static void* (*GetTake)(void* item, int takeidx) = nullptr;
+static int (*CountTakes)(void* item) = nullptr;
+static bool (*GetItemStateChunk)(void* item, char* strNeedBig, int strNeedBig_sz, bool isundoOptional) = nullptr;
+static double (*MIDI_GetPPQPosFromProjTime)(void* take, double projtime) = nullptr;
+static double (*MIDI_GetProjTimeFromPPQPos)(void* take, double ppqpos) = nullptr;
+static double (*TimeMap2_timeToQN)(void* proj, double tpos) = nullptr;
+static double (*GetMediaItemInfo_Value)(void* item, const char* parmname) = nullptr;
+static BOOL(*CoolSB_GetScrollInfo)(HWND hwnd, int nBar, LPSCROLLINFO lpsi) = nullptr;
+static int (*CoolSB_SetScrollPos)(HWND hwnd, int nBar, int nPos, BOOL fRedraw) = nullptr;
+static int (*CoolSB_SetScrollInfo)(HWND hwnd, int nBar, LPSCROLLINFO lpsi, BOOL fRedraw) = nullptr;
+static void (*ShowConsoleMsg)(const char* msg) = nullptr;
 
 // Extension state
 static HINSTANCE g_hInst = nullptr;
@@ -81,6 +100,7 @@ static std::thread g_vblankThread;
 // Registered Action IDs
 static int g_cmdOpenSettings = 0;
 static int g_cmdToggleScroll = 0;
+static int g_cmdMidiDiagnostics = 0;
 
 // Live user-configurable parameters (persisted via REAPER ExtState)
 static std::atomic<double> g_visualOffsetMs{ 0.0 };  // + = earlier, - = later
@@ -111,6 +131,68 @@ static int g_currentPlayheadX = -1;
 static bool g_followPaused = false;
 static double g_prevFreePlayheadPx = 0.0;
 
+// MIDI Editor smooth scrolling & playhead state
+enum class MidiTimebase
+{
+    ProjectBeats,   // 40459 (PPQ ticks)
+    ProjectTime,    // 40460 (seconds)
+    ProjectSynced,  // 40461 (seconds, synced to arrange view)
+    SourceBeats     // 40470 (PPQ ticks)
+};
+
+static bool g_midiActiveSmooth = false;
+static bool g_midiCalibrated = false;
+static bool g_midiNeedsRecalibrate = false;
+static bool g_midiInSelfScroll = false;
+static HWND g_midiCachedEditorHwnd = nullptr;
+static HWND g_midiViewHwnd = nullptr;
+static void* g_midiCachedTake = nullptr;
+static MidiTimebase g_midiCachedTimebase = MidiTimebase::ProjectBeats;
+static int g_midiCachedWidth = 0;
+static int g_midiCachedScrollMin = 0;
+static int g_midiCachedScrollMax = 0;
+static int g_midiCachedPxPerUnit1024 = -1;
+static double g_midiPxPerCoord = 0.0;      // pixels per PPQ tick (beats) or pixels per second (time/synced)
+static double g_midiOriginOffsetPx = 0.0;  // scrollPos == coord * pxPerCoord + originOffsetPx
+static int g_midiLastReqScrollPx = INT_MIN;
+static int g_midiLastActualScrollPx = INT_MIN;
+static int g_midiPlayheadX = -1;
+static bool g_midiFollowPaused = false;
+static double g_midiPrevFreePlayheadPx = 0.0;
+static LARGE_INTEGER g_midiLastCalQpc{};
+static LARGE_INTEGER g_midiLastIdleCheckQpc{};
+static std::string g_chunkBuf;
+static std::string g_lastCfgEditViewLine;
+
+// Diagnostics counters & ring buffer (zero overhead during normal playback)
+static uint64_t g_midiBitBltSeen = 0;
+static uint64_t g_midiBitBltDrawn = 0;
+static uint32_t g_midiCalCount = 0;
+
+struct MidiTraceEntry
+{
+    const char* tag = nullptr;
+    int reqPos = 0;
+    int posBefore = 0;
+    int posAfter = 0;
+    int playheadX = 0;
+    int nMax = 0;
+};
+static constexpr size_t MIDI_TRACE_CAP = 24;
+static MidiTraceEntry g_midiTrace[MIDI_TRACE_CAP]{};
+static size_t g_midiTraceHead = 0;
+static size_t g_midiTraceCount = 0;
+
+static void RecordMidiTrace(const char* tag, int reqPos, int posBefore, int posAfter, int playheadX, int nMax)
+{
+    g_midiTrace[g_midiTraceHead] = { tag, reqPos, posBefore, posAfter, playheadX, nMax };
+    g_midiTraceHead = (g_midiTraceHead + 1) % MIDI_TRACE_CAP;
+    if (g_midiTraceCount < MIDI_TRACE_CAP)
+    {
+        ++g_midiTraceCount;
+    }
+}
+
 // REAPER quantises the arrange scroll to whole pixels. Requesting exactly px/zoom can land on
 // px-1 due to floating-point error (px/zoom*zoom == px-0.0000001), producing 0px / 2px jumps
 // and back-and-forth jitter at some zoom levels. Biasing the request by a fraction of a pixel
@@ -128,15 +210,27 @@ static uint32_t* g_dibPixels = nullptr;
 static int g_dibWidth = 0;
 static int g_dibHeight = 0;
 
-// IAT Hook for GDI32!BitBlt
+// IAT Hook for GDI32!BitBlt (supports multiple modules: reaper.exe, reaper_midi.dll, etc.)
 using BitBlt_t = BOOL(WINAPI*)(HDC, int, int, int, int, HDC, int, int, DWORD);
 static BitBlt_t Real_BitBlt = &BitBlt;
-static void** g_iatBitBltSlot = nullptr;
+struct PatchedIatSlot
+{
+    HMODULE mod = nullptr;
+    void** slot = nullptr;
+    void* original = nullptr;
+};
+static std::vector<PatchedIatSlot> g_iatBitBltSlots;
 
 constexpr UINT WM_SMOOTH_TICK = WM_APP + 0x240;
 constexpr UINT_PTR MIDI_SUBCLASS_ID = 0x5253534D; // "RSSM"
 constexpr int ACTION_AUTO_SCROLL = 40036;
 constexpr int ACTION_CONT_SCROLL = 41817;
+constexpr int MIDI_SECTION_ID = 32060;
+constexpr int ACTION_MIDI_TIMEBASE_SRC_BEATS = 40459;
+constexpr int ACTION_MIDI_TIMEBASE_PROJ_BEATS = 40460;
+constexpr int ACTION_MIDI_TIMEBASE_PROJ_TIME = 40461;
+constexpr int ACTION_MIDI_TIMEBASE_PROJ_SYNCED = 40470;
+constexpr int ACTION_MIDI_AUTO_SCROLL = 40750;
 constexpr int BLENDMODE_HIDE_CURSOR = 131072; // 0x20000 = Normal 0.00 (invisible)
 
 constexpr int IDC_SLIDER_OFFSET = 2001;
@@ -448,126 +542,145 @@ static void PrepareBlendedPlayheadStrip(HDC hdcSrc, int srcX, int srcY, int stri
         }
 }
 
-// True for any blit onto the arrange window whose DC uses client coordinates. We deliberately accept
-// partial-height / partial-width blits as well as blits outside WM_PAINT: REAPER sometimes paints the
-// canvas in several pieces, and its own play-cursor timer re-blits a narrow strip around its (hidden)
-// cursor position. At zoom levels where that strip lands on our playhead column, it used to wipe our
-// playhead for a frame (visible flicker), because we only composited into one full-height paint blit.
-static bool IsArrangeClientBlit(HDC hdcDest)
+// True when hdcDest's origin matches targetHwnd's client origin (accepts partial-height/width blits
+// and blits outside WM_PAINT so REAPER's own cursor-timer strips cannot wipe our playhead).
+static bool IsClientOriginAligned(HDC hdcDest, HWND targetHwnd)
 {
-    if (!g_subclassedArrange || WindowFromDC(hdcDest) != g_subclassedArrange)
-    {
-        return false;
-    }
-
     POINT dcOrg{};
     POINT clientOrg{ 0, 0 };
-    if (GetDCOrgEx(hdcDest, &dcOrg) && ClientToScreen(g_subclassedArrange, &clientOrg))
+    if (GetDCOrgEx(hdcDest, &dcOrg) && ClientToScreen(targetHwnd, &clientOrg))
     {
         if (dcOrg.x != clientOrg.x || dcOrg.y != clientOrg.y)
         {
             return false;
         }
     }
-
     return true;
 }
 
 static BOOL WINAPI Hooked_BitBlt(HDC hdcDest, int x, int y, int cx, int cy, HDC hdcSrc, int xSrc, int ySrc, DWORD rop)
 {
-    const int playheadX = g_currentPlayheadX;
-    const int phWidth = g_playheadWidth.load(std::memory_order_relaxed);
-
-    // Cheap rejects first: only while playing, plain copies, and only if the blit covers our columns
-    if (g_wasPlaying && playheadX >= 0 && hdcDest && hdcSrc && rop == SRCCOPY && cx > 0 && cy > 0 &&
-        playheadX < (x + cx) && (playheadX + phWidth) > x &&
-        GetObjectType(hdcSrc) == OBJ_MEMDC && // only fresh off-screen content (never screen-to-screen copies)
-        IsArrangeClientBlit(hdcDest))
+    // Cheap rejects first: only while playing, plain copies from off-screen memory DCs
+    if (g_wasPlaying && hdcDest && hdcSrc && rop == SRCCOPY && cx > 0 && cy > 0 &&
+        GetObjectType(hdcSrc) == OBJ_MEMDC)
     {
-        // Clip to the client area: REAPER's themed scrollbars live in the non-client area below/right
-        // of the canvas but are blitted through a DC with the same origin, so without this the
-        // playhead would be painted over the horizontal scrollbar.
-        RECT client{};
-        GetClientRect(g_subclassedArrange, &client);
+        HWND dstWnd = WindowFromDC(hdcDest);
+        HWND targetHwnd = nullptr;
+        int playheadX = -1;
 
-        const int stripL = std::max({ playheadX, x, static_cast<int>(client.left) });
-        const int stripR = std::min({ playheadX + phWidth, x + cx, static_cast<int>(client.right) });
-        const int bandT = std::max(y, static_cast<int>(client.top));
-        const int bandB = std::min(y + cy, static_cast<int>(client.bottom));
-        const int stripW = stripR - stripL;
-        const int bandH = bandB - bandT;
-
-        if (stripW > 0 && bandH > 0 && EnsureDIBStrip(hdcSrc, phWidth, bandH))
+        if (dstWnd && dstWnd == g_subclassedArrange)
         {
-            const int srcStripX = xSrc + (stripL - x);
-            const int srcBandY = ySrc + (bandT - y);
+            targetHwnd = g_subclassedArrange;
+            playheadX = g_currentPlayheadX;
+        }
+        else if (dstWnd && g_midiActiveSmooth && dstWnd == g_midiViewHwnd)
+        {
+            ++g_midiBitBltSeen;
+            targetHwnd = g_midiViewHwnd;
+            playheadX = g_midiPlayheadX;
+        }
 
-            const int themeCol = Reaper_GetThemeColor ? Reaper_GetThemeColor("playcursor_color", 0) : -1;
-            PrepareBlendedPlayheadStrip(hdcSrc, srcStripX, srcBandY, stripW, bandH, themeCol, g_savedDrawMode);
+        const int phWidth = g_playheadWidth.load(std::memory_order_relaxed);
+        if (targetHwnd && playheadX >= 0 &&
+            playheadX < (x + cx) && (playheadX + phWidth) > x &&
+            IsClientOriginAligned(hdcDest, targetHwnd))
+        {
+            // Clip to the client area: REAPER's themed scrollbars live in the non-client area below/right
+            // of the canvas but are blitted through a DC with the same origin, so without this the
+            // playhead would be painted over the horizontal scrollbar.
+            RECT client{};
+            GetClientRect(targetHwnd, &client);
 
-            // Slice 1: Left of playhead (full blit height)
-            const int leftWidth = stripL - x;
-            if (leftWidth > 0)
+            const int stripL = std::max({ playheadX, x, static_cast<int>(client.left) });
+            const int stripR = std::min({ playheadX + phWidth, x + cx, static_cast<int>(client.right) });
+            const int bandT = std::max(y, static_cast<int>(client.top));
+            const int bandB = std::min(y + cy, static_cast<int>(client.bottom));
+            const int stripW = stripR - stripL;
+            const int bandH = bandB - bandT;
+
+            if (stripW > 0 && bandH > 0 && EnsureDIBStrip(hdcSrc, phWidth, bandH))
             {
-                Real_BitBlt(hdcDest, x, y, leftWidth, cy, hdcSrc, xSrc, ySrc, SRCCOPY);
+                if (targetHwnd == g_midiViewHwnd)
+                {
+                    ++g_midiBitBltDrawn;
+                }
+                const int srcStripX = xSrc + (stripL - x);
+                const int srcBandY = ySrc + (bandT - y);
+
+                const int themeCol = Reaper_GetThemeColor ? Reaper_GetThemeColor("playcursor_color", 0) : -1;
+                PrepareBlendedPlayheadStrip(hdcSrc, srcStripX, srcBandY, stripW, bandH, themeCol, g_savedDrawMode);
+
+                // Slice 1: Left of playhead (full blit height)
+                const int leftWidth = stripL - x;
+                if (leftWidth > 0)
+                {
+                    Real_BitBlt(hdcDest, x, y, leftWidth, cy, hdcSrc, xSrc, ySrc, SRCCOPY);
+                }
+
+                // Slice 2a: playhead columns above the client area (untouched source)
+                const int aboveH = bandT - y;
+                if (aboveH > 0)
+                {
+                    Real_BitBlt(hdcDest, stripL, y, stripW, aboveH, hdcSrc, srcStripX, ySrc, SRCCOPY);
+                }
+
+                // Slice 2b: blended playhead columns inside the client area
+                Real_BitBlt(hdcDest, stripL, bandT, stripW, bandH, g_memDC, 0, 0, SRCCOPY);
+
+                // Slice 2c: playhead columns below the client area, e.g. the scrollbar (untouched source)
+                const int belowH = (y + cy) - bandB;
+                if (belowH > 0)
+                {
+                    Real_BitBlt(hdcDest, stripL, bandB, stripW, belowH, hdcSrc, srcStripX, srcBandY + bandH, SRCCOPY);
+                }
+
+                // Slice 3: Right of playhead (full blit height)
+                const int rightWidth = (x + cx) - stripR;
+                if (rightWidth > 0)
+                {
+                    Real_BitBlt(hdcDest, stripR, y, rightWidth, cy, hdcSrc, srcStripX + stripW, ySrc, SRCCOPY);
+                }
+
+                return TRUE;
             }
-
-            // Slice 2a: playhead columns above the client area (untouched source)
-            const int aboveH = bandT - y;
-            if (aboveH > 0)
-            {
-                Real_BitBlt(hdcDest, stripL, y, stripW, aboveH, hdcSrc, srcStripX, ySrc, SRCCOPY);
-            }
-
-            // Slice 2b: blended playhead columns inside the client area
-            Real_BitBlt(hdcDest, stripL, bandT, stripW, bandH, g_memDC, 0, 0, SRCCOPY);
-
-            // Slice 2c: playhead columns below the client area, e.g. the scrollbar (untouched source)
-            const int belowH = (y + cy) - bandB;
-            if (belowH > 0)
-            {
-                Real_BitBlt(hdcDest, stripL, bandB, stripW, belowH, hdcSrc, srcStripX, srcBandY + bandH, SRCCOPY);
-            }
-
-            // Slice 3: Right of playhead (full blit height)
-            const int rightWidth = (x + cx) - stripR;
-            if (rightWidth > 0)
-            {
-                Real_BitBlt(hdcDest, stripR, y, rightWidth, cy, hdcSrc, srcStripX + stripW, ySrc, SRCCOPY);
-            }
-
-            return TRUE;
         }
     }
 
     return Real_BitBlt(hdcDest, x, y, cx, cy, hdcSrc, xSrc, ySrc, rop);
 }
 
-static void InstallBitBltHook()
+static bool InstallBitBltHookForModule(HMODULE hMod)
 {
-    HMODULE hMod = GetModuleHandleW(nullptr);
     if (!hMod)
     {
-        return;
+        return false;
+    }
+
+    for (const auto& entry : g_iatBitBltSlots)
+    {
+        if (entry.mod == hMod)
+        {
+            return true;
+        }
     }
 
     auto* base = reinterpret_cast<uint8_t*>(hMod);
     auto* dos = reinterpret_cast<PIMAGE_DOS_HEADER>(base);
     if (dos->e_magic != IMAGE_DOS_SIGNATURE)
     {
-        return;
+        return false;
     }
 
     auto* nt = reinterpret_cast<PIMAGE_NT_HEADERS>(base + dos->e_lfanew);
     if (nt->Signature != IMAGE_NT_SIGNATURE)
     {
-        return;
+        return false;
     }
 
     const DWORD importRva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
     if (!importRva)
     {
-        return;
+        return false;
     }
 
     auto* importDesc = reinterpret_cast<PIMAGE_IMPORT_DESCRIPTOR>(base + importRva);
@@ -595,29 +708,68 @@ static void InstallBitBltHook()
                 DWORD oldProtect = 0;
                 if (VirtualProtect(&iatThunk->u1.Function, sizeof(ULONG_PTR), PAGE_READWRITE, &oldProtect))
                 {
-                    g_iatBitBltSlot = reinterpret_cast<void**>(&iatThunk->u1.Function);
-                    Real_BitBlt = reinterpret_cast<BitBlt_t>(iatThunk->u1.Function);
-                    iatThunk->u1.Function = reinterpret_cast<ULONG_PTR>(&Hooked_BitBlt);
+                    void* origFn = reinterpret_cast<void*>(iatThunk->u1.Function);
+                    if (origFn != reinterpret_cast<void*>(&Hooked_BitBlt))
+                    {
+                        if (g_iatBitBltSlots.empty())
+                        {
+                            Real_BitBlt = reinterpret_cast<BitBlt_t>(origFn);
+                        }
+                        iatThunk->u1.Function = reinterpret_cast<ULONG_PTR>(&Hooked_BitBlt);
+                        g_iatBitBltSlots.push_back({ hMod, reinterpret_cast<void**>(&iatThunk->u1.Function), origFn });
+                    }
                     VirtualProtect(&iatThunk->u1.Function, sizeof(ULONG_PTR), oldProtect, &oldProtect);
+                    return true;
                 }
-                return;
+                return false;
             }
+        }
+    }
+    return false;
+}
+
+static void EnsureWindowModuleBitBltHooked(HWND hwnd)
+{
+    if (!hwnd || !IsWindow(hwnd))
+    {
+        return;
+    }
+
+    const ULONG_PTR classProc = static_cast<ULONG_PTR>(GetClassLongPtrW(hwnd, GCLP_WNDPROC));
+    if (classProc)
+    {
+        HMODULE hMod = nullptr;
+        if (GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(classProc),
+            &hMod) && hMod)
+        {
+            InstallBitBltHookForModule(hMod);
         }
     }
 }
 
+static void InstallBitBltHook()
+{
+    InstallBitBltHookForModule(GetModuleHandleW(nullptr));
+    InstallBitBltHookForModule(GetModuleHandleW(L"reaper_midi.dll"));
+}
+
 static void RemoveBitBltHook()
 {
-    if (g_iatBitBltSlot && Real_BitBlt)
+    for (const auto& entry : g_iatBitBltSlots)
     {
-        DWORD oldProtect = 0;
-        if (VirtualProtect(g_iatBitBltSlot, sizeof(void*), PAGE_READWRITE, &oldProtect))
+        if (entry.slot && entry.original)
         {
-            *g_iatBitBltSlot = reinterpret_cast<void*>(Real_BitBlt);
-            VirtualProtect(g_iatBitBltSlot, sizeof(void*), oldProtect, &oldProtect);
+            DWORD oldProtect = 0;
+            if (VirtualProtect(entry.slot, sizeof(void*), PAGE_READWRITE, &oldProtect))
+            {
+                *entry.slot = entry.original;
+                VirtualProtect(entry.slot, sizeof(void*), oldProtect, &oldProtect);
+            }
         }
-        g_iatBitBltSlot = nullptr;
     }
+    g_iatBitBltSlots.clear();
 }
 
 static LRESULT CALLBACK ArrangeWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -656,6 +808,22 @@ static void RestoreArrangeSubclass()
     }
 }
 
+static void StopMidiPlaybackState()
+{
+    g_midiActiveSmooth = false;
+    g_midiPlayheadX = -1;
+    g_midiLastReqScrollPx = INT_MIN;
+    g_midiLastActualScrollPx = INT_MIN;
+    g_midiFollowPaused = false;
+}
+
+static void ResetMidiSmoothState()
+{
+    StopMidiPlaybackState();
+    g_midiCalibrated = false;
+    g_midiNeedsRecalibrate = false;
+}
+
 static LRESULT CALLBACK MidiEditorSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR /*dwRefData*/)
 {
     if (uMsg == WM_NCDESTROY)
@@ -668,6 +836,16 @@ static LRESULT CALLBACK MidiEditorSubclassProc(HWND hwnd, UINT uMsg, WPARAM wPar
         {
             g_lastSeenMidiEditor = nullptr;
         }
+        if (hwnd == g_midiViewHwnd)
+        {
+            g_midiViewHwnd = nullptr;
+            ResetMidiSmoothState();
+        }
+        if (hwnd == g_midiCachedEditorHwnd)
+        {
+            g_midiCachedEditorHwnd = nullptr;
+            ResetMidiSmoothState();
+        }
         return DefSubclassProc(hwnd, uMsg, wParam, lParam);
     }
 
@@ -675,6 +853,20 @@ static LRESULT CALLBACK MidiEditorSubclassProc(HWND hwnd, UINT uMsg, WPARAM wPar
     if (uMsg == WM_NCHITTEST || uMsg == WM_SETCURSOR || uMsg == WM_GETTEXT ||
         uMsg == WM_GETTEXTLENGTH || uMsg == WM_GETDLGCODE || uMsg == WM_GETOBJECT)
     {
+        return DefSubclassProc(hwnd, uMsg, wParam, lParam);
+    }
+
+    // When full smooth MIDI editor mode is active, keep REAPER's native playhead hidden
+    // (we draw our own 240Hz playhead in Hooked_BitBlt) and repaint midiview cleanly.
+    // Otherwise (e.g. Notation / Event List view or uncalibrated), fall back to showing
+    // REAPER's native playhead during MIDI editor messages.
+    if (g_wasPlaying && g_midiActiveSmooth)
+    {
+        ScopedNativeCursorOverride cursorGuard(true);
+        if (uMsg == WM_PAINT && hwnd == g_midiViewHwnd)
+        {
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
         return DefSubclassProc(hwnd, uMsg, wParam, lParam);
     }
 
@@ -747,6 +939,734 @@ static void RestoreMidiEditorSubclasses()
     }
     g_subclassedMidiHwnds.clear();
     g_lastSeenMidiEditor = nullptr;
+    g_midiViewHwnd = nullptr;
+    g_midiCachedEditorHwnd = nullptr;
+    ResetMidiSmoothState();
+}
+
+static HWND FindMidiViewHwnd(HWND midiHwnd)
+{
+    if (!midiHwnd || !IsWindow(midiHwnd))
+    {
+        return nullptr;
+    }
+
+    HWND h = GetDlgItem(midiHwnd, 1001);
+    if (h && IsWindow(h))
+    {
+        wchar_t title[64]{};
+        GetWindowTextW(h, title, 64);
+        if (_wcsicmp(title, L"midiview") == 0)
+        {
+            return h;
+        }
+    }
+
+    HWND found = nullptr;
+    EnumChildWindows(midiHwnd, [](HWND child, LPARAM lp) -> BOOL
+    {
+        wchar_t title[64]{};
+        GetWindowTextW(child, title, 64);
+        if (_wcsicmp(title, L"midiview") == 0)
+        {
+            *reinterpret_cast<HWND*>(lp) = child;
+            return FALSE;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&found));
+
+    return found ? found : h;
+}
+
+static bool GetMidiScrollInfo(HWND midiview, SCROLLINFO* si)
+{
+    if (!midiview || !si)
+    {
+        return false;
+    }
+    si->cbSize = sizeof(SCROLLINFO);
+    si->fMask = SIF_ALL;
+    if (CoolSB_GetScrollInfo)
+    {
+        return CoolSB_GetScrollInfo(midiview, SB_HORZ, si) != FALSE;
+    }
+    return GetScrollInfo(midiview, SB_HORZ, si) != FALSE;
+}
+
+static int SetMidiHorizontalScroll(HWND midiview, int targetPos, SCROLLINFO* outVerify = nullptr)
+{
+    g_midiInSelfScroll = true;
+
+    if (CoolSB_SetScrollInfo)
+    {
+        SCROLLINFO si{};
+        si.cbSize = sizeof(SCROLLINFO);
+        si.fMask = SIF_POS | SIF_TRACKPOS;
+        si.nPos = targetPos;
+        si.nTrackPos = targetPos;
+        CoolSB_SetScrollInfo(midiview, SB_HORZ, &si, TRUE);
+    }
+    else if (CoolSB_SetScrollPos)
+    {
+        CoolSB_SetScrollPos(midiview, SB_HORZ, targetPos, TRUE);
+    }
+    else
+    {
+        SetScrollPos(midiview, SB_HORZ, targetPos, TRUE);
+    }
+
+    SendMessageW(midiview, WM_HSCROLL, MAKEWPARAM(SB_THUMBPOSITION, static_cast<WORD>(targetPos & 0xFFFF)), 0);
+
+    g_midiInSelfScroll = false;
+
+    SCROLLINFO verify{};
+    if (GetMidiScrollInfo(midiview, &verify))
+    {
+        if (outVerify)
+        {
+            *outVerify = verify;
+        }
+        return verify.nPos;
+    }
+    return targetPos;
+}
+
+static MidiTimebase QueryMidiTimebase(HWND midiHwnd)
+{
+    if (GetToggleCommandStateEx)
+    {
+        if (GetToggleCommandStateEx(MIDI_SECTION_ID, ACTION_MIDI_TIMEBASE_PROJ_SYNCED) == 1)
+        {
+            return MidiTimebase::ProjectSynced;
+        }
+        if (GetToggleCommandStateEx(MIDI_SECTION_ID, ACTION_MIDI_TIMEBASE_PROJ_TIME) == 1)
+        {
+            return MidiTimebase::ProjectTime;
+        }
+        if (GetToggleCommandStateEx(MIDI_SECTION_ID, ACTION_MIDI_TIMEBASE_SRC_BEATS) == 1)
+        {
+            return MidiTimebase::SourceBeats;
+        }
+        if (GetToggleCommandStateEx(MIDI_SECTION_ID, ACTION_MIDI_TIMEBASE_PROJ_BEATS) == 1)
+        {
+            return MidiTimebase::ProjectBeats;
+        }
+    }
+
+    if (MIDIEditor_GetSetting_int)
+    {
+        const int unit = MIDIEditor_GetSetting_int(midiHwnd, "timebase_unit");
+        if (unit == 0)
+        {
+            return MidiTimebase::ProjectTime;
+        }
+    }
+    return MidiTimebase::ProjectBeats;
+}
+
+static bool ParseTakeCfgEditView(void* take, double* outLeftPos, double* outHZoom, std::string* outRawLine = nullptr)
+{
+    if (!take || !GetMediaItemTake_Item || !GetItemStateChunk)
+    {
+        return false;
+    }
+
+    void* item = GetMediaItemTake_Item(take);
+    if (!item)
+    {
+        return false;
+    }
+
+    int activeTakeIdx = 0;
+    if (CountTakes && GetTake)
+    {
+        const int nTakes = CountTakes(item);
+        for (int i = 0; i < nTakes; ++i)
+        {
+            if (GetTake(item, i) == take)
+            {
+                activeTakeIdx = i;
+                break;
+            }
+        }
+    }
+
+    if (g_chunkBuf.size() < 262144)
+    {
+        g_chunkBuf.resize(262144);
+    }
+
+    bool gotChunk = false;
+    for (int attempt = 0; attempt < 6; ++attempt)
+    {
+        g_chunkBuf[0] = '\0';
+        if (!GetItemStateChunk(item, &g_chunkBuf[0], static_cast<int>(g_chunkBuf.size()), false))
+        {
+            return false;
+        }
+        const size_t len = std::strlen(g_chunkBuf.c_str());
+        if (len + 4 < g_chunkBuf.size() || g_chunkBuf.size() >= (8u * 1024u * 1024u))
+        {
+            gotChunk = true;
+            break;
+        }
+        g_chunkBuf.resize(g_chunkBuf.size() * 2);
+    }
+
+    if (!gotChunk)
+    {
+        return false;
+    }
+
+    int currentTake = 0;
+    const char* matchedLine = nullptr;
+    const char* fallbackLine = nullptr;
+    size_t matchedLen = 0;
+    size_t fallbackLen = 0;
+
+    const char* p = g_chunkBuf.c_str();
+    while (*p)
+    {
+        const char* lineStart = p;
+        while (*p && *p != '\n' && *p != '\r')
+        {
+            ++p;
+        }
+        const char* lineEnd = p;
+        while (*p == '\n' || *p == '\r')
+        {
+            ++p;
+        }
+
+        while (lineStart < lineEnd && (*lineStart == ' ' || *lineStart == '\t'))
+        {
+            ++lineStart;
+        }
+        const size_t len = static_cast<size_t>(lineEnd - lineStart);
+
+        if (len >= 4 && std::strncmp(lineStart, "TAKE", 4) == 0 && (len == 4 || lineStart[4] == ' '))
+        {
+            ++currentTake;
+        }
+        else if (len > 12 && std::strncmp(lineStart, "CFGEDITVIEW ", 12) == 0)
+        {
+            if (!fallbackLine)
+            {
+                fallbackLine = lineStart;
+                fallbackLen = len;
+            }
+            if (currentTake == activeTakeIdx)
+            {
+                matchedLine = lineStart;
+                matchedLen = len;
+                break;
+            }
+        }
+    }
+
+    const char* useLine = matchedLine ? matchedLine : fallbackLine;
+    const size_t useLen = matchedLine ? matchedLen : fallbackLen;
+    if (!useLine)
+    {
+        return false;
+    }
+
+    std::string lineStr(useLine, useLen);
+    const char* numPtr = lineStr.c_str() + 12; // after "CFGEDITVIEW "
+    char* end1 = nullptr;
+    const double leftPos = std::strtod(numPtr, &end1);
+    if (end1 == numPtr)
+    {
+        return false;
+    }
+    char* end2 = nullptr;
+    const double hZoom = std::strtod(end1, &end2);
+    if (end2 == end1 || hZoom <= 1e-9)
+    {
+        return false;
+    }
+
+    if (outLeftPos) *outLeftPos = leftPos;
+    if (outHZoom) *outHZoom = hZoom;
+    if (outRawLine) *outRawLine = lineStr;
+    return true;
+}
+
+static double TimeToMidiCoord(void* take, MidiTimebase tb, double timeSec)
+{
+    if (tb == MidiTimebase::ProjectTime || tb == MidiTimebase::ProjectSynced)
+    {
+        return timeSec;
+    }
+    if (take && MIDI_GetPPQPosFromProjTime)
+    {
+        return MIDI_GetPPQPosFromProjTime(take, timeSec);
+    }
+    return timeSec;
+}
+
+static bool CalibrateMidiView(HWND midiHwnd, HWND midiview, void* take, MidiTimebase tb, int width, const SCROLLINFO& si, int pxPerUnit1024, double arrangeZoom)
+{
+    double cfgLeftPos = 0.0;
+    double cfgHZoom = 0.0;
+    std::string rawLine;
+    if (!ParseTakeCfgEditView(take, &cfgLeftPos, &cfgHZoom, &rawLine))
+    {
+        return false;
+    }
+
+    double leftCoord = cfgLeftPos;
+    if (tb == MidiTimebase::ProjectTime || tb == MidiTimebase::ProjectSynced)
+    {
+        // CFGEDITVIEW's leftmost position is always stored in PPQ ticks even in Project Time / Synced
+        if (!MIDI_GetProjTimeFromPPQPos)
+        {
+            return false;
+        }
+        leftCoord = MIDI_GetProjTimeFromPPQPos(take, cfgLeftPos);
+    }
+
+    const double pxPerCoord = (tb == MidiTimebase::ProjectSynced && arrangeZoom > 0.0001) ? arrangeZoom : cfgHZoom;
+    if (pxPerCoord <= 1e-9)
+    {
+        return false;
+    }
+
+    g_lastCfgEditViewLine = rawLine;
+    g_midiCachedEditorHwnd = midiHwnd;
+    g_midiViewHwnd = midiview;
+    g_midiCachedTake = take;
+    g_midiCachedTimebase = tb;
+    g_midiCachedWidth = width;
+    g_midiCachedScrollMin = si.nMin;
+    g_midiCachedScrollMax = si.nMax;
+    g_midiCachedPxPerUnit1024 = pxPerUnit1024;
+    g_midiPxPerCoord = pxPerCoord;
+    g_midiOriginOffsetPx = static_cast<double>(si.nPos) - (leftCoord * pxPerCoord);
+    g_midiCalibrated = true;
+    g_midiNeedsRecalibrate = false;
+    g_midiLastReqScrollPx = INT_MIN;
+    g_midiLastActualScrollPx = INT_MIN;
+    QueryPerformanceCounter(&g_midiLastCalQpc);
+    ++g_midiCalCount;
+    RecordMidiTrace("CAL", static_cast<int>(std::llround(g_midiOriginOffsetPx)), si.nPos, si.nPos, -1, si.nMax);
+
+    EnsureWindowModuleBitBltHooked(midiview);
+    return true;
+}
+
+static bool MidiNeedsCalibration(HWND midiHwnd, HWND midiview, void* take, MidiTimebase tb, int width, const SCROLLINFO& si, int pxPerUnit1024, double arrangeZoom)
+{
+    if (!g_midiCalibrated || g_midiNeedsRecalibrate ||
+        midiHwnd != g_midiCachedEditorHwnd ||
+        midiview != g_midiViewHwnd ||
+        take != g_midiCachedTake ||
+        tb != g_midiCachedTimebase ||
+        width != g_midiCachedWidth)
+    {
+        return true;
+    }
+
+    if (tb == MidiTimebase::ProjectSynced && arrangeZoom > 0.0001 &&
+        std::abs(arrangeZoom - g_midiPxPerCoord) > (arrangeZoom * 1e-9))
+    {
+        return true;
+    }
+
+    // On REAPER 7.80+, pixels_per_timebase_unit detects zoom changes directly without
+    // relying on si.nMax (which REAPER can fluctuate by +/-1px during normal scrolling).
+    if (pxPerUnit1024 > 0)
+    {
+        return pxPerUnit1024 != g_midiCachedPxPerUnit1024;
+    }
+
+    // Fallback for older REAPER without pixels_per_timebase_unit: ignore small scroll-induced nMax jitter
+    return std::abs(si.nMax - g_midiCachedScrollMax) > 32;
+}
+
+static void PrecalibrateMidiEditorIfStopped()
+{
+    if (!MIDIEditor_GetActive || !MIDIEditor_GetTake)
+    {
+        return;
+    }
+
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    const double sinceLast = static_cast<double>(now.QuadPart - g_midiLastIdleCheckQpc.QuadPart) / static_cast<double>(g_qpcFreq.QuadPart);
+    if (g_midiLastIdleCheckQpc.QuadPart != 0 && sinceLast < 0.100)
+    {
+        return;
+    }
+    g_midiLastIdleCheckQpc = now;
+
+    HWND midiHwnd = MIDIEditor_GetActive();
+    if (!midiHwnd || !IsWindow(midiHwnd) || !IsWindowVisible(midiHwnd))
+    {
+        return;
+    }
+    if (MIDIEditor_GetMode && MIDIEditor_GetMode(midiHwnd) != 0)
+    {
+        return;
+    }
+    HWND midiview = FindMidiViewHwnd(midiHwnd);
+    if (!midiview || !IsWindow(midiview) || !IsWindowVisible(midiview))
+    {
+        return;
+    }
+    RECT rc{};
+    GetClientRect(midiview, &rc);
+    const int width = rc.right - rc.left;
+    if (width <= 0)
+    {
+        return;
+    }
+    void* take = MIDIEditor_GetTake(midiHwnd);
+    if (!take)
+    {
+        return;
+    }
+    SCROLLINFO si{};
+    if (!GetMidiScrollInfo(midiview, &si))
+    {
+        return;
+    }
+
+    const MidiTimebase tb = QueryMidiTimebase(midiHwnd);
+    const int pxPerUnit1024 = MIDIEditor_GetSetting_int ? MIDIEditor_GetSetting_int(midiHwnd, "pixels_per_timebase_unit") : -1;
+    const double arrangeZoom = GetHZoomLevel ? GetHZoomLevel() : 0.0;
+
+    if (MidiNeedsCalibration(midiHwnd, midiview, take, tb, width, si, pxPerUnit1024, arrangeZoom))
+    {
+        CalibrateMidiView(midiHwnd, midiview, take, tb, width, si, pxPerUnit1024, arrangeZoom);
+    }
+}
+
+static void UpdateMidiEditor(double currentArrangeZoom)
+{
+    if (!MIDIEditor_GetActive || !MIDIEditor_GetTake)
+    {
+        StopMidiPlaybackState();
+        return;
+    }
+
+    HWND midiHwnd = MIDIEditor_GetActive();
+    if (!midiHwnd || !IsWindow(midiHwnd) || !IsWindowVisible(midiHwnd))
+    {
+        StopMidiPlaybackState();
+        return;
+    }
+
+    // Only engage smooth piano-roll mode in Piano Roll view (mode 0); Notation / Event List fall back to native playhead
+    if (MIDIEditor_GetMode && MIDIEditor_GetMode(midiHwnd) != 0)
+    {
+        StopMidiPlaybackState();
+        return;
+    }
+
+    HWND midiview = FindMidiViewHwnd(midiHwnd);
+    if (!midiview || !IsWindow(midiview) || !IsWindowVisible(midiview))
+    {
+        StopMidiPlaybackState();
+        return;
+    }
+
+    RECT rc{};
+    GetClientRect(midiview, &rc);
+    const int width = rc.right - rc.left;
+    if (width <= 0)
+    {
+        StopMidiPlaybackState();
+        return;
+    }
+
+    void* take = MIDIEditor_GetTake(midiHwnd);
+    if (!take)
+    {
+        StopMidiPlaybackState();
+        return;
+    }
+
+    SCROLLINFO si{};
+    if (!GetMidiScrollInfo(midiview, &si))
+    {
+        StopMidiPlaybackState();
+        return;
+    }
+
+    const MidiTimebase tb = QueryMidiTimebase(midiHwnd);
+    const int pxPerUnit1024 = MIDIEditor_GetSetting_int ? MIDIEditor_GetSetting_int(midiHwnd, "pixels_per_timebase_unit") : -1;
+
+    if (MidiNeedsCalibration(midiHwnd, midiview, take, tb, width, si, pxPerUnit1024, currentArrangeZoom))
+    {
+        // Rate-limit GetItemStateChunk during playback: calling it repeatedly stalls REAPER's audio buffer.
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        const double sinceCal = static_cast<double>(now.QuadPart - g_midiLastCalQpc.QuadPart) / static_cast<double>(g_qpcFreq.QuadPart);
+        if (g_midiLastCalQpc.QuadPart == 0 || sinceCal >= 0.150)
+        {
+            if (!CalibrateMidiView(midiHwnd, midiview, take, tb, width, si, pxPerUnit1024, currentArrangeZoom))
+            {
+                ResetMidiSmoothState();
+                return;
+            }
+        }
+        else if (!g_midiCalibrated)
+        {
+            return;
+        }
+    }
+
+    // Disable REAPER's native MIDI editor auto-scroll while we drive the viewport
+    if (GetToggleCommandStateEx && MIDIEditor_OnCommand)
+    {
+        if (GetToggleCommandStateEx(MIDI_SECTION_ID, ACTION_MIDI_AUTO_SCROLL) == 1)
+        {
+            MIDIEditor_OnCommand(midiHwnd, ACTION_MIDI_AUTO_SCROLL);
+        }
+    }
+
+    const bool wasSmooth = g_midiActiveSmooth;
+    g_midiActiveSmooth = true;
+
+    const double playheadCoord = TimeToMidiCoord(take, tb, g_smoothPlayPos);
+    const double playheadScrollPxD = playheadCoord * g_midiPxPerCoord + g_midiOriginOffsetPx;
+    const int64_t playheadTotalPx = static_cast<int64_t>(std::llround(playheadScrollPxD));
+
+    if (!wasSmooth)
+    {
+        // Match arrange view: if playback starts with the playhead already visible left of anchor,
+        // let it glide to the anchor before scrolling starts.
+        g_midiFollowPaused = false;
+        if (g_scrollEnabled.load(std::memory_order_relaxed) && tb != MidiTimebase::ProjectSynced)
+        {
+            const double anchorPx = std::round(static_cast<double>(width) * g_anchorRatio.load(std::memory_order_relaxed));
+            const double startPx = playheadScrollPxD - static_cast<double>(si.nPos);
+            if (startPx >= 0.0 && startPx < anchorPx)
+            {
+                g_midiFollowPaused = true;
+                g_midiPrevFreePlayheadPx = startPx;
+            }
+        }
+    }
+
+    if (tb == MidiTimebase::ProjectSynced)
+    {
+        // Arrange view already smoothly scrolls the synced MIDI editor; just place our 240Hz playhead
+        g_midiPlayheadX = static_cast<int>(playheadTotalPx - static_cast<int64_t>(si.nPos));
+    }
+    else if (g_scrollEnabled.load(std::memory_order_relaxed))
+    {
+        const double anchor = g_anchorRatio.load(std::memory_order_relaxed);
+        const int anchorPx = static_cast<int>(std::round(static_cast<double>(width) * anchor));
+
+        // Detect if the user manually panned the MIDI editor (wheel, scrollbar, hand-drag, etc.).
+        // Allow up to 2px tolerance so REAPER's own internal rounding nudges never falsely pause following.
+        if (!g_midiFollowPaused && g_midiLastActualScrollPx != INT_MIN && std::abs(si.nPos - g_midiLastActualScrollPx) > 2)
+        {
+            g_midiFollowPaused = true;
+            g_midiPrevFreePlayheadPx = playheadScrollPxD - static_cast<double>(si.nPos);
+            RecordMidiTrace("PAN", g_midiLastActualScrollPx, si.nPos, si.nPos, static_cast<int>(std::round(g_midiPrevFreePlayheadPx)), si.nMax);
+        }
+
+        if (g_midiFollowPaused)
+        {
+            const double freePx = playheadScrollPxD - static_cast<double>(si.nPos);
+            g_midiPlayheadX = static_cast<int>(std::round(freePx));
+
+            const bool caughtUp = (g_midiPrevFreePlayheadPx < anchorPx) && (freePx >= anchorPx);
+            const bool ranOffRight = (g_midiPrevFreePlayheadPx >= 0.0 && g_midiPrevFreePlayheadPx < width) && (freePx >= width);
+            g_midiPrevFreePlayheadPx = freePx;
+
+            if (caughtUp || ranOffRight)
+            {
+                g_midiFollowPaused = false;
+                g_midiLastReqScrollPx = INT_MIN;
+                g_midiLastActualScrollPx = INT_MIN;
+                RecordMidiTrace("RES", anchorPx, si.nPos, si.nPos, g_midiPlayheadX, si.nMax);
+            }
+        }
+
+        if (!g_midiFollowPaused)
+        {
+            const int64_t target64 = std::max<int64_t>(static_cast<int64_t>(si.nMin), playheadTotalPx - static_cast<int64_t>(anchorPx));
+            const int targetScrollPx = static_cast<int>(std::min<int64_t>(target64, static_cast<int64_t>(INT_MAX)));
+
+            if (targetScrollPx != g_midiLastReqScrollPx)
+            {
+                // Pre-set playhead X so any synchronous repaint inside WM_HSCROLL draws at the right column
+                g_midiPlayheadX = static_cast<int>(playheadTotalPx - static_cast<int64_t>(targetScrollPx));
+
+                SCROLLINFO verify{};
+                const int actualPos = SetMidiHorizontalScroll(midiview, targetScrollPx, &verify);
+                RecordMidiTrace("SCR", targetScrollPx, si.nPos, actualPos, static_cast<int>(playheadTotalPx - static_cast<int64_t>(actualPos)), verify.nMax);
+                g_midiLastReqScrollPx = targetScrollPx;
+                g_midiLastActualScrollPx = actualPos;
+                if (verify.cbSize == sizeof(SCROLLINFO))
+                {
+                    g_midiCachedScrollMin = verify.nMin;
+                    g_midiCachedScrollMax = verify.nMax;
+                }
+            }
+
+            const int curScroll = (g_midiLastActualScrollPx != INT_MIN) ? g_midiLastActualScrollPx : si.nPos;
+            g_midiPlayheadX = static_cast<int>(playheadTotalPx - static_cast<int64_t>(curScroll));
+        }
+    }
+    else
+    {
+        g_midiPlayheadX = static_cast<int>(playheadTotalPx - static_cast<int64_t>(si.nPos));
+    }
+
+    InvalidateRect(midiview, nullptr, FALSE);
+    UpdateWindow(midiview);
+}
+
+static void DumpMidiDiagnostics()
+{
+    if (!ShowConsoleMsg)
+    {
+        return;
+    }
+
+    std::string out;
+    out.reserve(2048);
+    char buf[512]{};
+
+    out += "=== SmoothScroll MIDI Editor Diagnostics ===\n";
+
+    HWND midiHwnd = MIDIEditor_GetActive ? MIDIEditor_GetActive() : nullptr;
+    std::snprintf(buf, sizeof(buf), "midiHwnd=%p visible=%d mode=%d\n",
+        midiHwnd,
+        midiHwnd ? static_cast<int>(IsWindowVisible(midiHwnd)) : 0,
+        (midiHwnd && MIDIEditor_GetMode) ? MIDIEditor_GetMode(midiHwnd) : -99);
+    out += buf;
+
+    if (!midiHwnd)
+    {
+        out += "No active MIDI editor.\n";
+        ShowConsoleMsg(out.c_str());
+        return;
+    }
+
+    HWND midiview = FindMidiViewHwnd(midiHwnd);
+    RECT mrc{};
+    if (midiview) GetClientRect(midiview, &mrc);
+    RECT mscr{};
+    if (midiview) GetWindowRect(midiview, &mscr);
+    RECT ascr{};
+    if (g_subclassedArrange) GetWindowRect(g_subclassedArrange, &ascr);
+
+    std::snprintf(buf, sizeof(buf), "midiview=%p client=(%ldx%ld) screen=(%ld,%ld)-(%ld,%ld) arrangeScreenX=%ld\n",
+        midiview, mrc.right - mrc.left, mrc.bottom - mrc.top,
+        mscr.left, mscr.top, mscr.right, mscr.bottom, ascr.left);
+    out += buf;
+
+    SCROLLINFO si{};
+    const bool gotSi = GetMidiScrollInfo(midiview, &si);
+    std::snprintf(buf, sizeof(buf), "CoolSB_GetScrollInfo=%p CoolSB_SetScrollInfo=%p ok=%d nMin=%d nMax=%d nPage=%u nPos=%d nTrackPos=%d\n",
+        reinterpret_cast<void*>(CoolSB_GetScrollInfo),
+        reinterpret_cast<void*>(CoolSB_SetScrollInfo),
+        static_cast<int>(gotSi), si.nMin, si.nMax, si.nPage, si.nPos, si.nTrackPos);
+    out += buf;
+
+    const int tbUnit = MIDIEditor_GetSetting_int ? MIDIEditor_GetSetting_int(midiHwnd, "timebase_unit") : -99;
+    const int pxPerUnit = MIDIEditor_GetSetting_int ? MIDIEditor_GetSetting_int(midiHwnd, "pixels_per_timebase_unit") : -99;
+    std::snprintf(buf, sizeof(buf), "MIDIEditor_GetSetting_int: timebase_unit=%d pixels_per_timebase_unit=%d (%.4f)\n",
+        tbUnit, pxPerUnit, pxPerUnit / 1024.0);
+    out += buf;
+
+    if (GetToggleCommandStateEx)
+    {
+        std::snprintf(buf, sizeof(buf), "Toggles(32060): SrcBeats(40459)=%d ProjBeats(40460)=%d ProjTime(40461)=%d ProjSynced(40470)=%d AutoScroll(40750)=%d\n",
+            GetToggleCommandStateEx(MIDI_SECTION_ID, ACTION_MIDI_TIMEBASE_SRC_BEATS),
+            GetToggleCommandStateEx(MIDI_SECTION_ID, ACTION_MIDI_TIMEBASE_PROJ_BEATS),
+            GetToggleCommandStateEx(MIDI_SECTION_ID, ACTION_MIDI_TIMEBASE_PROJ_TIME),
+            GetToggleCommandStateEx(MIDI_SECTION_ID, ACTION_MIDI_TIMEBASE_PROJ_SYNCED),
+            GetToggleCommandStateEx(MIDI_SECTION_ID, ACTION_MIDI_AUTO_SCROLL));
+        out += buf;
+    }
+
+    void* take = MIDIEditor_GetTake ? MIDIEditor_GetTake(midiHwnd) : nullptr;
+    double cfgLeft = 0.0, cfgZoom = 0.0;
+    std::string rawCfg;
+    const bool gotCfg = ParseTakeCfgEditView(take, &cfgLeft, &cfgZoom, &rawCfg);
+    const double cfgLeftSec = (gotCfg && take && MIDI_GetProjTimeFromPPQPos) ? MIDI_GetProjTimeFromPPQPos(take, cfgLeft) : 0.0;
+    std::snprintf(buf, sizeof(buf), "take=%p CFGEDITVIEW ok=%d leftPPQ=%.4f leftSec=%.4fs hZoom=%.6f raw=[%s]\n",
+        take, static_cast<int>(gotCfg), cfgLeft, cfgLeftSec, cfgZoom, rawCfg.c_str());
+    out += buf;
+
+    const double playPos = GetPlayPosition ? GetPlayPosition() : 0.0;
+    const double ppqPos = (take && MIDI_GetPPQPosFromProjTime) ? MIDI_GetPPQPosFromProjTime(take, playPos) : 0.0;
+    const double qnPos = TimeMap2_timeToQN ? TimeMap2_timeToQN(nullptr, playPos) : 0.0;
+    const double arrZoom = GetHZoomLevel ? GetHZoomLevel() : 0.0;
+    std::snprintf(buf, sizeof(buf), "playPos=%.4fs ppq=%.2f qn=%.4f arrangeZoom=%.4f\n",
+        playPos, ppqPos, qnPos, arrZoom);
+    out += buf;
+
+    std::snprintf(buf, sizeof(buf), "state: smooth=%d cal=%d calCount=%u tb=%d pxPerCoord=%.6f originOff=%.2f playheadX=%d followPaused=%d\n",
+        static_cast<int>(g_midiActiveSmooth), static_cast<int>(g_midiCalibrated), g_midiCalCount,
+        static_cast<int>(g_midiCachedTimebase), g_midiPxPerCoord, g_midiOriginOffsetPx,
+        g_midiPlayheadX, static_cast<int>(g_midiFollowPaused));
+    out += buf;
+
+    std::snprintf(buf, sizeof(buf), "BitBlt IAT hooks=%zu midiBitBltSeen=%llu midiBitBltDrawn=%llu\n",
+        g_iatBitBltSlots.size(),
+        static_cast<unsigned long long>(g_midiBitBltSeen),
+        static_cast<unsigned long long>(g_midiBitBltDrawn));
+    out += buf;
+
+    for (const auto& slot : g_iatBitBltSlots)
+    {
+        wchar_t modPath[MAX_PATH]{};
+        GetModuleFileNameW(slot.mod, modPath, MAX_PATH);
+        std::snprintf(buf, sizeof(buf), "  hookedMod=%p (%ls)\n", slot.mod, modPath);
+        out += buf;
+    }
+
+    if (midiview)
+    {
+        const ULONG_PTR clsProc = static_cast<ULONG_PTR>(GetClassLongPtrW(midiview, GCLP_WNDPROC));
+        HMODULE hOwner = nullptr;
+        wchar_t ownerPath[MAX_PATH]{};
+        if (clsProc && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(clsProc), &hOwner) && hOwner)
+        {
+            GetModuleFileNameW(hOwner, ownerPath, MAX_PATH);
+        }
+        std::snprintf(buf, sizeof(buf), "midiview ownerMod=%p (%ls)\n", hOwner, ownerPath);
+        out += buf;
+    }
+
+    out += "Recent MIDI trace (tag req before->after phX nMax):\n";
+    const size_t startIdx = (g_midiTraceCount == MIDI_TRACE_CAP) ? g_midiTraceHead : 0;
+    for (size_t i = 0; i < g_midiTraceCount; ++i)
+    {
+        const auto& e = g_midiTrace[(startIdx + i) % MIDI_TRACE_CAP];
+        std::snprintf(buf, sizeof(buf), "  %s req=%d %d->%d phX=%d nMax=%d\n",
+            e.tag ? e.tag : "?", e.reqPos, e.posBefore, e.posAfter, e.playheadX, e.nMax);
+        out += buf;
+    }
+
+    out += "Children of midiHwnd:\n";
+    EnumChildWindows(midiHwnd, [](HWND child, LPARAM lp) -> BOOL
+    {
+        auto* s = reinterpret_cast<std::string*>(lp);
+        wchar_t cls[64]{};
+        wchar_t txt[64]{};
+        GetClassNameW(child, cls, 64);
+        GetWindowTextW(child, txt, 64);
+        RECT r{};
+        GetClientRect(child, &r);
+        const int id = GetDlgCtrlID(child);
+        char line[256]{};
+        std::snprintf(line, sizeof(line), "  id=%d hwnd=%p vis=%d (%ldx%ld) cls=%ls txt=%ls\n",
+            id, child, static_cast<int>(IsWindowVisible(child)),
+            r.right - r.left, r.bottom - r.top, cls, txt);
+        *s += line;
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&out));
+
+    ShowConsoleMsg(out.c_str());
 }
 
 static void OnMainThreadVBlank()
@@ -776,9 +1696,16 @@ static void OnMainThreadVBlank()
             g_lastScrollPx = -1;
             g_currentPlayheadX = -1;
             g_followPaused = false;
+            HWND prevMidiView = g_midiViewHwnd;
+            StopMidiPlaybackState();
             SetNativePlayheadHidden(false);
             InvalidateRect(arrangeHwnd, nullptr, FALSE);
+            if (prevMidiView && IsWindow(prevMidiView))
+            {
+                InvalidateRect(prevMidiView, nullptr, FALSE);
+            }
         }
+        PrecalibrateMidiEditorIfStopped();
         return;
     }
 
@@ -1013,6 +1940,8 @@ static void OnMainThreadVBlank()
             UpdateWindow(timelineHwnd);
         }
     }
+
+    UpdateMidiEditor(currentZoom);
 }
 
 // Live non-modal Settings Window
@@ -1060,6 +1989,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             const int pct = static_cast<int>(SendMessageW(g_anchorSlider, TBM_GETPOS, 0, 0));
             g_anchorRatio.store(static_cast<double>(pct) * 0.01, std::memory_order_relaxed);
             g_lastScrollPx = -1;
+            g_midiLastReqScrollPx = INT_MIN;
             UpdateSettingsLabels();
             SaveSettings();
         }
@@ -1081,6 +2011,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             const bool checked = (SendMessageW(g_scrollCheckbox, BM_GETCHECK, 0, 0) == BST_CHECKED);
             g_scrollEnabled.store(checked, std::memory_order_relaxed);
             g_lastScrollPx = -1;
+            g_midiLastReqScrollPx = INT_MIN;
             SaveSettings();
         }
         else if (id == IDC_BTN_RESET)
@@ -1089,6 +2020,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             g_anchorRatio.store(0.50, std::memory_order_relaxed);
             g_playheadWidth.store(2, std::memory_order_relaxed);
             g_lastScrollPx = -1;
+            g_midiLastReqScrollPx = INT_MIN;
             SendMessageW(g_offsetSlider, TBM_SETPOS, TRUE, 0 - OFFSET_MIN_MS);
             SendMessageW(g_anchorSlider, TBM_SETPOS, TRUE, 50);
             SendMessageW(g_widthSlider, TBM_SETPOS, TRUE, 2);
@@ -1221,11 +2153,17 @@ static bool HandlePluginCommand(int command)
         const bool next = !g_scrollEnabled.load(std::memory_order_relaxed);
         g_scrollEnabled.store(next, std::memory_order_relaxed);
         g_lastScrollPx = -1;
+        g_midiLastReqScrollPx = INT_MIN;
         if (g_scrollCheckbox && IsWindow(g_scrollCheckbox))
         {
             SendMessageW(g_scrollCheckbox, BM_SETCHECK, next ? BST_CHECKED : BST_UNCHECKED, 0);
         }
         SaveSettings();
+        return true;
+    }
+    if (command != 0 && command == g_cmdMidiDiagnostics)
+    {
+        DumpMidiDiagnostics();
         return true;
     }
     return false;
@@ -1283,6 +2221,10 @@ static void InsertIntoExtensionsMenu()
                     if (g_cmdToggleScroll)
                     {
                         AppendMenuW(hExtMenu, MF_STRING, static_cast<UINT_PTR>(g_cmdToggleScroll), L"SmoothScroll: Toggle Continuous Scroll");
+                    }
+                    if (g_cmdMidiDiagnostics)
+                    {
+                        AppendMenuW(hExtMenu, MF_STRING, static_cast<UINT_PTR>(g_cmdMidiDiagnostics), L"SmoothScroll: MIDI Editor Diagnostics (Console)");
                     }
                 }
                 break;
@@ -1375,6 +2317,23 @@ extern "C" __declspec(dllexport) int ReaperPluginEntry(HINSTANCE hInstance, reap
     *(void**)&SetExtState = rec->GetFunc("SetExtState");
     *(void**)&AddExtensionsMainMenu = rec->GetFunc("AddExtensionsMainMenu");
     *(void**)&MIDIEditor_GetActive = rec->GetFunc("MIDIEditor_GetActive");
+    *(void**)&MIDIEditor_GetTake = rec->GetFunc("MIDIEditor_GetTake");
+    *(void**)&MIDIEditor_GetMode = rec->GetFunc("MIDIEditor_GetMode");
+    *(void**)&MIDIEditor_OnCommand = rec->GetFunc("MIDIEditor_OnCommand");
+    *(void**)&MIDIEditor_GetSetting_int = rec->GetFunc("MIDIEditor_GetSetting_int");
+    *(void**)&GetToggleCommandStateEx = rec->GetFunc("GetToggleCommandStateEx");
+    *(void**)&GetMediaItemTake_Item = rec->GetFunc("GetMediaItemTake_Item");
+    *(void**)&GetTake = rec->GetFunc("GetTake");
+    *(void**)&CountTakes = rec->GetFunc("CountTakes");
+    *(void**)&GetItemStateChunk = rec->GetFunc("GetItemStateChunk");
+    *(void**)&MIDI_GetPPQPosFromProjTime = rec->GetFunc("MIDI_GetPPQPosFromProjTime");
+    *(void**)&MIDI_GetProjTimeFromPPQPos = rec->GetFunc("MIDI_GetProjTimeFromPPQPos");
+    *(void**)&TimeMap2_timeToQN = rec->GetFunc("TimeMap2_timeToQN");
+    *(void**)&GetMediaItemInfo_Value = rec->GetFunc("GetMediaItemInfo_Value");
+    *(void**)&CoolSB_GetScrollInfo = rec->GetFunc("CoolSB_GetScrollInfo");
+    *(void**)&CoolSB_SetScrollPos = rec->GetFunc("CoolSB_SetScrollPos");
+    *(void**)&CoolSB_SetScrollInfo = rec->GetFunc("CoolSB_SetScrollInfo");
+    *(void**)&ShowConsoleMsg = rec->GetFunc("ShowConsoleMsg");
 
     LoadSettings();
     QueryPerformanceFrequency(&g_qpcFreq);
@@ -1384,8 +2343,10 @@ extern "C" __declspec(dllexport) int ReaperPluginEntry(HINSTANCE hInstance, reap
     {
         static custom_action_register_t actSettings{ 0, "SMOOTHSCROLL_SETTINGS", "SmoothScroll: Open live settings window...", nullptr };
         static custom_action_register_t actToggle{ 0, "SMOOTHSCROLL_TOGGLE_SCROLL", "SmoothScroll: Toggle smooth continuous scrolling", nullptr };
+        static custom_action_register_t actMidiDiag{ 0, "SMOOTHSCROLL_MIDI_DIAG", "SmoothScroll: MIDI Editor Diagnostics (Console)", nullptr };
         g_cmdOpenSettings = rec->Register("custom_action", &actSettings);
         g_cmdToggleScroll = rec->Register("custom_action", &actToggle);
+        g_cmdMidiDiagnostics = rec->Register("custom_action", &actMidiDiag);
         rec->Register("hookcommand", reinterpret_cast<void*>(&HookCommandProc));
         rec->Register("hookcommand2", reinterpret_cast<void*>(&HookCommandProc2));
         rec->Register("toggleaction", reinterpret_cast<void*>(&ToggleActionCallback));
