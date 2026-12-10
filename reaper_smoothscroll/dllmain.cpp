@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstring>
 #include <algorithm>
+#include <vector>
 
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "winmm.lib")
@@ -53,6 +54,7 @@ static const char* (*GetLastColorThemeFile)() = nullptr;
 static const char* (*GetExtState)(const char* section, const char* key) = nullptr;
 static void (*SetExtState)(const char* section, const char* key, const char* val, bool persist) = nullptr;
 static bool (*AddExtensionsMainMenu)() = nullptr;
+static HWND(*MIDIEditor_GetActive)() = nullptr;
 
 // Extension state
 static HINSTANCE g_hInst = nullptr;
@@ -69,6 +71,9 @@ static HWND g_scrollCheckbox = nullptr;
 
 static HWND g_subclassedArrange = nullptr;
 static WNDPROC g_origArrangeProc = nullptr;
+static std::vector<HWND> g_subclassedMidiHwnds;
+static HWND g_lastSeenMidiEditor = nullptr;
+static uint32_t g_midiScanCounter = 0;
 static std::atomic<bool> g_running{ false };
 static std::atomic<bool> g_tickInFlight{ false };
 static std::thread g_vblankThread;
@@ -88,7 +93,8 @@ static LARGE_INTEGER g_lastFrameTime{};
 static LARGE_INTEGER g_lastRawPosQpc{};
 static double g_lastRawPos = -1.0;
 static bool g_wasPlaying = false;
-static bool g_nativeCursorHidden = false;
+static bool g_nativeCursorHidden = false;   // Logical state: true while playback hides arrange's native playhead
+static bool g_appliedCursorHidden = false;  // Actual playcursor_drawmode currently applied in REAPER
 static int g_savedDrawMode = 0x28000; // Default fallback: Normal 0.50 (163840)
 
 static double g_smoothPlayPos = 0.0;
@@ -128,6 +134,7 @@ static BitBlt_t Real_BitBlt = &BitBlt;
 static void** g_iatBitBltSlot = nullptr;
 
 constexpr UINT WM_SMOOTH_TICK = WM_APP + 0x240;
+constexpr UINT_PTR MIDI_SUBCLASS_ID = 0x5253534D; // "RSSM"
 constexpr int ACTION_AUTO_SCROLL = 40036;
 constexpr int ACTION_CONT_SCROLL = 41817;
 constexpr int BLENDMODE_HIDE_CURSOR = 131072; // 0x20000 = Normal 0.00 (invisible)
@@ -289,25 +296,67 @@ static int QueryUserPlaycursorDrawMode()
     return 0x28000; // Default: Normal 0.50 (163840)
 }
 
-static void SetNativePlayheadHidden(bool hide)
+static void ApplyNativeCursorHiddenState(bool hide)
 {
-    if (!Reaper_SetThemeColor || g_nativeCursorHidden == hide)
+    if (!Reaper_SetThemeColor || g_appliedCursorHidden == hide)
     {
         return;
     }
 
     if (hide)
     {
-        g_savedDrawMode = QueryUserPlaycursorDrawMode();
         Reaper_SetThemeColor("playcursor_drawmode", BLENDMODE_HIDE_CURSOR, 0);
-        g_nativeCursorHidden = true;
     }
     else
     {
         Reaper_SetThemeColor("playcursor_drawmode", -1, 0);
-        g_nativeCursorHidden = false;
     }
+    g_appliedCursorHidden = hide;
 }
+
+static void SetNativePlayheadHidden(bool hide)
+{
+    if (!Reaper_SetThemeColor)
+    {
+        return;
+    }
+
+    if (hide && !g_nativeCursorHidden)
+    {
+        g_savedDrawMode = QueryUserPlaycursorDrawMode();
+    }
+
+    g_nativeCursorHidden = hide;
+    ApplyNativeCursorHiddenState(hide);
+}
+
+// Temporarily overrides playcursor_drawmode for the duration of a window message while playback
+// is hiding the native cursor (used to keep the native playhead visible in the MIDI editor and
+// guaranteed hidden in the arrange view even during nested repaints).
+struct ScopedNativeCursorOverride
+{
+    bool changed = false;
+    bool prevApplied = false;
+
+    explicit ScopedNativeCursorOverride(bool wantHidden)
+    {
+        if (g_nativeCursorHidden && g_appliedCursorHidden != wantHidden)
+        {
+            prevApplied = g_appliedCursorHidden;
+            ApplyNativeCursorHiddenState(wantHidden);
+            changed = true;
+        }
+    }
+
+    ~ScopedNativeCursorOverride()
+    {
+        if (changed)
+        {
+            // If playback stopped during this message, leave the native cursor visible.
+            ApplyNativeCursorHiddenState(g_nativeCursorHidden ? prevApplied : false);
+        }
+    }
+};
 
 // Copies a stripW x height column block from hdcSrc into g_memDC and blends the playhead colour
 // into it. Caller must have called EnsureDIBStrip() with width >= stripW.
@@ -349,54 +398,54 @@ static void PrepareBlendedPlayheadStrip(HDC hdcSrc, int srcX, int srcY, int stri
     const int stride = g_dibWidth;
 
     for (int row = 0; row < height; ++row)
-    for (int col = 0; col < stripW; ++col)
-    {
-        const int i = row * stride + col;
-        const uint32_t dst = g_dibPixels[i];
-        const int dstR = (dst >> 16) & 0xFF;
-        const int dstG = (dst >> 8) & 0xFF;
-        const int dstB = dst & 0xFF;
-
-        int blendedR = srcR;
-        int blendedG = srcG;
-        int blendedB = srcB;
-
-        switch (blendType)
+        for (int col = 0; col < stripW; ++col)
         {
-        case 1: // Add
-            blendedR = std::min(255, dstR + srcR);
-            blendedG = std::min(255, dstG + srcG);
-            blendedB = std::min(255, dstB + srcB);
-            break;
+            const int i = row * stride + col;
+            const uint32_t dst = g_dibPixels[i];
+            const int dstR = (dst >> 16) & 0xFF;
+            const int dstG = (dst >> 8) & 0xFF;
+            const int dstB = dst & 0xFF;
 
-        case 2: // Dodge
-            blendedR = (srcR >= 255) ? 255 : std::min(255, (dstR * 255) / (255 - srcR));
-            blendedG = (srcG >= 255) ? 255 : std::min(255, (dstG * 255) / (255 - srcG));
-            blendedB = (srcB >= 255) ? 255 : std::min(255, (dstB * 255) / (255 - srcB));
-            break;
+            int blendedR = srcR;
+            int blendedG = srcG;
+            int blendedB = srcB;
 
-        case 3: // Multiply
-            blendedR = (dstR * srcR) / 255;
-            blendedG = (dstG * srcG) / 255;
-            blendedB = (dstB * srcB) / 255;
-            break;
+            switch (blendType)
+            {
+            case 1: // Add
+                blendedR = std::min(255, dstR + srcR);
+                blendedG = std::min(255, dstG + srcG);
+                blendedB = std::min(255, dstB + srcB);
+                break;
 
-        case 4: // Overlay
-            blendedR = (dstR < 128) ? ((2 * dstR * srcR) / 255) : (255 - (2 * (255 - dstR) * (255 - srcR)) / 255);
-            blendedG = (dstG < 128) ? ((2 * dstG * srcG) / 255) : (255 - (2 * (255 - dstG) * (255 - srcG)) / 255);
-            blendedB = (dstB < 128) ? ((2 * dstB * srcB) / 255) : (255 - (2 * (255 - dstB) * (255 - srcB)) / 255);
-            break;
+            case 2: // Dodge
+                blendedR = (srcR >= 255) ? 255 : std::min(255, (dstR * 255) / (255 - srcR));
+                blendedG = (srcG >= 255) ? 255 : std::min(255, (dstG * 255) / (255 - srcG));
+                blendedB = (srcB >= 255) ? 255 : std::min(255, (dstB * 255) / (255 - srcB));
+                break;
 
-        default: // 0 = Normal
-            break;
+            case 3: // Multiply
+                blendedR = (dstR * srcR) / 255;
+                blendedG = (dstG * srcG) / 255;
+                blendedB = (dstB * srcB) / 255;
+                break;
+
+            case 4: // Overlay
+                blendedR = (dstR < 128) ? ((2 * dstR * srcR) / 255) : (255 - (2 * (255 - dstR) * (255 - srcR)) / 255);
+                blendedG = (dstG < 128) ? ((2 * dstG * srcG) / 255) : (255 - (2 * (255 - dstG) * (255 - srcG)) / 255);
+                blendedB = (dstB < 128) ? ((2 * dstB * srcB) / 255) : (255 - (2 * (255 - dstB) * (255 - srcB)) / 255);
+                break;
+
+            default: // 0 = Normal
+                break;
+            }
+
+            const uint32_t outR = static_cast<uint32_t>((dstR * invAlpha256 + blendedR * alpha256) >> 8);
+            const uint32_t outG = static_cast<uint32_t>((dstG * invAlpha256 + blendedG * alpha256) >> 8);
+            const uint32_t outB = static_cast<uint32_t>((dstB * invAlpha256 + blendedB * alpha256) >> 8);
+
+            g_dibPixels[i] = (outR << 16) | (outG << 8) | outB;
         }
-
-        const uint32_t outR = static_cast<uint32_t>((dstR * invAlpha256 + blendedR * alpha256) >> 8);
-        const uint32_t outG = static_cast<uint32_t>((dstG * invAlpha256 + blendedG * alpha256) >> 8);
-        const uint32_t outB = static_cast<uint32_t>((dstB * invAlpha256 + blendedB * alpha256) >> 8);
-
-        g_dibPixels[i] = (outR << 16) | (outG << 8) | outB;
-    }
 }
 
 // True for any blit onto the arrange window whose DC uses client coordinates. We deliberately accept
@@ -575,7 +624,10 @@ static LRESULT CALLBACK ArrangeWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 {
     if (msg == WM_PAINT && g_wasPlaying)
     {
-        // Always repaint the full canvas while playing so the playhead column is refreshed
+        // Always repaint the full canvas while playing so the playhead column is refreshed,
+        // and guarantee REAPER's native playhead stays hidden even if this paint was triggered
+        // synchronously from inside a MIDI editor message.
+        ScopedNativeCursorOverride cursorGuard(true);
         InvalidateRect(hwnd, nullptr, FALSE);
         return CallWindowProcW(g_origArrangeProc, hwnd, msg, wParam, lParam);
     }
@@ -604,6 +656,99 @@ static void RestoreArrangeSubclass()
     }
 }
 
+static LRESULT CALLBACK MidiEditorSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR /*dwRefData*/)
+{
+    if (uMsg == WM_NCDESTROY)
+    {
+        RemoveWindowSubclass(hwnd, MidiEditorSubclassProc, uIdSubclass);
+        g_subclassedMidiHwnds.erase(
+            std::remove(g_subclassedMidiHwnds.begin(), g_subclassedMidiHwnds.end(), hwnd),
+            g_subclassedMidiHwnds.end());
+        if (hwnd == g_lastSeenMidiEditor)
+        {
+            g_lastSeenMidiEditor = nullptr;
+        }
+        return DefSubclassProc(hwnd, uMsg, wParam, lParam);
+    }
+
+    // Skip high-frequency non-drawing query messages to avoid unnecessary theme lookups
+    if (uMsg == WM_NCHITTEST || uMsg == WM_SETCURSOR || uMsg == WM_GETTEXT ||
+        uMsg == WM_GETTEXTLENGTH || uMsg == WM_GETDLGCODE || uMsg == WM_GETOBJECT)
+    {
+        return DefSubclassProc(hwnd, uMsg, wParam, lParam);
+    }
+
+    ScopedNativeCursorOverride cursorGuard(false);
+    return DefSubclassProc(hwnd, uMsg, wParam, lParam);
+}
+
+static void SubclassMidiWindow(HWND hwnd)
+{
+    if (!hwnd || !IsWindow(hwnd))
+    {
+        return;
+    }
+    if (hwnd == g_hwndMain || hwnd == g_subclassedArrange || hwnd == g_settingsHwnd || hwnd == g_msgHwnd)
+    {
+        return;
+    }
+    if (std::find(g_subclassedMidiHwnds.begin(), g_subclassedMidiHwnds.end(), hwnd) != g_subclassedMidiHwnds.end())
+    {
+        return;
+    }
+
+    if (SetWindowSubclass(hwnd, MidiEditorSubclassProc, MIDI_SUBCLASS_ID, 0))
+    {
+        g_subclassedMidiHwnds.push_back(hwnd);
+    }
+}
+
+static void EnsureMidiEditorSubclassed()
+{
+    if (!MIDIEditor_GetActive)
+    {
+        return;
+    }
+
+    HWND midiHwnd = MIDIEditor_GetActive();
+    if (!midiHwnd || !IsWindow(midiHwnd))
+    {
+        g_lastSeenMidiEditor = nullptr;
+        return;
+    }
+
+    ++g_midiScanCounter;
+    if (midiHwnd != g_lastSeenMidiEditor || (g_midiScanCounter % 60) == 0)
+    {
+        // Prune any stale handles defensively
+        g_subclassedMidiHwnds.erase(
+            std::remove_if(g_subclassedMidiHwnds.begin(), g_subclassedMidiHwnds.end(),
+                [](HWND h) { return !h || !IsWindow(h); }),
+            g_subclassedMidiHwnds.end());
+
+        g_lastSeenMidiEditor = midiHwnd;
+        SubclassMidiWindow(midiHwnd);
+        EnumChildWindows(midiHwnd, [](HWND child, LPARAM) -> BOOL
+            {
+                SubclassMidiWindow(child);
+                return TRUE;
+            }, 0);
+    }
+}
+
+static void RestoreMidiEditorSubclasses()
+{
+    for (HWND hwnd : g_subclassedMidiHwnds)
+    {
+        if (hwnd && IsWindow(hwnd))
+        {
+            RemoveWindowSubclass(hwnd, MidiEditorSubclassProc, MIDI_SUBCLASS_ID);
+        }
+    }
+    g_subclassedMidiHwnds.clear();
+    g_lastSeenMidiEditor = nullptr;
+}
+
 static void OnMainThreadVBlank()
 {
     if (!g_hwndMain || !GetPlayState || !GetPlayPosition || !GetSet_ArrangeView2 || !GetHZoomLevel)
@@ -618,6 +763,7 @@ static void OnMainThreadVBlank()
     }
 
     EnsureArrangeSubclassed(arrangeHwnd);
+    EnsureMidiEditorSubclassed();
 
     const int playState = GetPlayState();
     const bool isPlaying = (playState & 1) != 0 && (playState & 2) == 0;
@@ -809,9 +955,9 @@ static void OnMainThreadVBlank()
                 g_lastScrollPx = targetScrollPx;
 
                 auto viewStartToPx = [currentZoom](double start) -> int64_t
-                {
-                    return static_cast<int64_t>(std::llround(start * currentZoom - SCROLL_REQ_BIAS_PX));
-                };
+                    {
+                        return static_cast<int64_t>(std::llround(start * currentZoom - SCROLL_REQ_BIAS_PX));
+                    };
 
                 double reqStart = (targetScrollPx > 0)
                     ? (static_cast<double>(targetScrollPx) + SCROLL_REQ_BIAS_PX) / currentZoom
@@ -1191,6 +1337,7 @@ extern "C" __declspec(dllexport) int ReaperPluginEntry(HINSTANCE hInstance, reap
             g_vblankThread.join();
         }
         RemoveBitBltHook();
+        RestoreMidiEditorSubclasses();
         RestoreArrangeSubclass();
         SetNativePlayheadHidden(false);
         CleanupDIB();
@@ -1227,6 +1374,7 @@ extern "C" __declspec(dllexport) int ReaperPluginEntry(HINSTANCE hInstance, reap
     *(void**)&GetExtState = rec->GetFunc("GetExtState");
     *(void**)&SetExtState = rec->GetFunc("SetExtState");
     *(void**)&AddExtensionsMainMenu = rec->GetFunc("AddExtensionsMainMenu");
+    *(void**)&MIDIEditor_GetActive = rec->GetFunc("MIDIEditor_GetActive");
 
     LoadSettings();
     QueryPerformanceFrequency(&g_qpcFreq);
