@@ -1,0 +1,7 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="reaper_smoothscroll/reaper_smoothscroll.vcxproj" Id="67864bfe-29db-4146-bf28-7d63010949b3" />
+</Solution>
