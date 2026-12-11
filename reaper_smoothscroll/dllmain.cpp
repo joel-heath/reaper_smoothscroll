@@ -2839,55 +2839,83 @@ static int ToggleActionCallback(int command_id)
     return -1;
 }
 
-static void InsertIntoExtensionsMenu()
+static int (*g_pluginRegister)(const char*, void*) = nullptr;
+
+static void PopulateSmoothScrollSubmenu(HMENU hSub)
 {
-    if (!g_hwndMain || !g_cmdOpenSettings)
+    if (!hSub)
     {
         return;
     }
 
-    if (AddExtensionsMainMenu)
+    if (g_cmdOpenSettings)
     {
-        AddExtensionsMainMenu();
+        AppendMenuW(hSub, MF_STRING, static_cast<UINT_PTR>(g_cmdOpenSettings), L"Live Settings...");
     }
+    AppendMenuW(hSub, MF_SEPARATOR, 0, nullptr);
+    if (g_cmdJumpFollow)
+    {
+        AppendMenuW(hSub, MF_STRING, static_cast<UINT_PTR>(g_cmdJumpFollow), L"Jump to Playhead and Follow");
+    }
+    if (g_cmdToggleFollow)
+    {
+        AppendMenuW(hSub, MF_STRING, static_cast<UINT_PTR>(g_cmdToggleFollow), L"Toggle Follow Playhead");
+    }
+    if (g_cmdToggleScroll)
+    {
+        const UINT flags = MF_STRING | (g_scrollEnabled.load(std::memory_order_relaxed) ? MF_CHECKED : MF_UNCHECKED);
+        AppendMenuW(hSub, flags, static_cast<UINT_PTR>(g_cmdToggleScroll), L"Continuous Smooth Scrolling");
+    }
+    AppendMenuW(hSub, MF_SEPARATOR, 0, nullptr);
+    if (g_cmdMidiDiagnostics)
+    {
+        AppendMenuW(hSub, MF_STRING, static_cast<UINT_PTR>(g_cmdMidiDiagnostics), L"MIDI Editor Diagnostics (Console)");
+    }
+}
 
-    HMENU hMainMenu = GetMenu(g_hwndMain);
-    if (!hMainMenu)
+// Official REAPER menu hook: REAPER rebuilds the Extensions menu after all plugins finish
+// loading (which wipes one-shot AppendMenu calls made in ReaperPluginEntry) and invokes this
+// callback with menustr == "Main extensions".
+static void CustomMenuHook(const char* menustr, HMENU menu, int flag)
+{
+    if (!menustr || !menu || std::strcmp(menustr, "Main extensions") != 0)
     {
         return;
     }
 
-    const int count = GetMenuItemCount(hMainMenu);
-    for (int i = 0; i < count; ++i)
+    if (flag == 0)
     {
-        wchar_t title[64]{};
-        if (GetMenuStringW(hMainMenu, i, title, 64, MF_BYPOSITION) > 0)
+        // Avoid duplicate insertion if REAPER invokes initialize more than once on the same HMENU
+        const int count = GetMenuItemCount(menu);
+        for (int i = 0; i < count; ++i)
         {
-            if (wcsstr(title, L"Extensions") != nullptr || wcsstr(title, L"&Extensions") != nullptr)
+            wchar_t title[64]{};
+            if (GetMenuStringW(menu, i, title, 64, MF_BYPOSITION) > 0 && std::wcscmp(title, L"SmoothScroll") == 0)
             {
-                HMENU hExtMenu = GetSubMenu(hMainMenu, i);
-                if (hExtMenu)
-                {
-                    AppendMenuW(hExtMenu, MF_STRING, static_cast<UINT_PTR>(g_cmdOpenSettings), L"SmoothScroll Live Settings...");
-                    if (g_cmdJumpFollow)
-                    {
-                        AppendMenuW(hExtMenu, MF_STRING, static_cast<UINT_PTR>(g_cmdJumpFollow), L"SmoothScroll: Jump to Playhead and Follow");
-                    }
-                    if (g_cmdToggleFollow)
-                    {
-                        AppendMenuW(hExtMenu, MF_STRING, static_cast<UINT_PTR>(g_cmdToggleFollow), L"SmoothScroll: Toggle Follow Playhead");
-                    }
-                    if (g_cmdToggleScroll)
-                    {
-                        AppendMenuW(hExtMenu, MF_STRING, static_cast<UINT_PTR>(g_cmdToggleScroll), L"SmoothScroll: Toggle Continuous Scroll");
-                    }
-                    if (g_cmdMidiDiagnostics)
-                    {
-                        AppendMenuW(hExtMenu, MF_STRING, static_cast<UINT_PTR>(g_cmdMidiDiagnostics), L"SmoothScroll: MIDI Editor Diagnostics (Console)");
-                    }
-                }
-                break;
+                return;
             }
+        }
+
+        HMENU hSub = CreatePopupMenu();
+        if (hSub)
+        {
+            PopulateSmoothScrollSubmenu(hSub);
+            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(hSub), L"SmoothScroll");
+        }
+    }
+    else if (flag == 1)
+    {
+        // Refresh toggle checkmarks right before the Extensions menu opens
+        if (g_cmdToggleScroll)
+        {
+            CheckMenuItem(menu, static_cast<UINT>(g_cmdToggleScroll),
+                MF_BYCOMMAND | (g_scrollEnabled.load(std::memory_order_relaxed) ? MF_CHECKED : MF_UNCHECKED));
+        }
+        if (g_cmdToggleFollow)
+        {
+            const bool following = g_wasPlaying && !g_followPaused && g_scrollEnabled.load(std::memory_order_relaxed);
+            CheckMenuItem(menu, static_cast<UINT>(g_cmdToggleFollow),
+                MF_BYCOMMAND | (following ? MF_CHECKED : MF_UNCHECKED));
         }
     }
 }
@@ -2936,6 +2964,11 @@ extern "C" __declspec(dllexport) int ReaperPluginEntry(HINSTANCE hInstance, reap
         if (g_vblankThread.joinable())
         {
             g_vblankThread.join();
+        }
+        if (g_pluginRegister)
+        {
+            g_pluginRegister("-hookcustommenu", reinterpret_cast<void*>(&CustomMenuHook));
+            g_pluginRegister = nullptr;
         }
         RemoveBitBltHook();
         RestoreMidiEditorSubclasses();
@@ -3016,12 +3049,17 @@ extern "C" __declspec(dllexport) int ReaperPluginEntry(HINSTANCE hInstance, reap
         g_cmdMidiJumpFollow = rec->Register("custom_action", &actMidiJumpFollow);
         g_cmdMidiToggleFollow = rec->Register("custom_action", &actMidiToggleFollow);
         g_cmdMidiOpenSettings = rec->Register("custom_action", &actMidiSettings);
+        g_pluginRegister = rec->Register;
         rec->Register("hookcommand", reinterpret_cast<void*>(&HookCommandProc));
         rec->Register("hookcommand2", reinterpret_cast<void*>(&HookCommandProc2));
         rec->Register("toggleaction", reinterpret_cast<void*>(&ToggleActionCallback));
+        rec->Register("hookcustommenu", reinterpret_cast<void*>(&CustomMenuHook));
     }
 
-    InsertIntoExtensionsMenu();
+    if (AddExtensionsMainMenu)
+    {
+        AddExtensionsMainMenu();
+    }
 
     WNDCLASSW wc{};
     wc.lpfnWndProc = MsgWndProc;
