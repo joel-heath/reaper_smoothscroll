@@ -87,6 +87,8 @@ static HWND g_anchorLabel = nullptr;
 static HWND g_widthSlider = nullptr;
 static HWND g_widthLabel = nullptr;
 static HWND g_scrollCheckbox = nullptr;
+static HWND g_autoResumeCheckbox = nullptr;
+static HWND g_preserveMidiZoomCheckbox = nullptr;
 
 static HWND g_subclassedArrange = nullptr;
 static WNDPROC g_origArrangeProc = nullptr;
@@ -97,15 +99,22 @@ static std::atomic<bool> g_running{ false };
 static std::atomic<bool> g_tickInFlight{ false };
 static std::thread g_vblankThread;
 
-// Registered Action IDs
+// Registered Action IDs (Main section = 0, MIDI Editor section = 32060)
 static int g_cmdOpenSettings = 0;
 static int g_cmdToggleScroll = 0;
+static int g_cmdJumpFollow = 0;
+static int g_cmdToggleFollow = 0;
 static int g_cmdMidiDiagnostics = 0;
+static int g_cmdMidiJumpFollow = 0;
+static int g_cmdMidiToggleFollow = 0;
+static int g_cmdMidiOpenSettings = 0;
 
 // Live user-configurable parameters (persisted via REAPER ExtState)
 static std::atomic<double> g_visualOffsetMs{ 0.0 };  // + = earlier, - = later
 static std::atomic<double> g_anchorRatio{ 0.50 };    // 0.50 = centre of arrange view
-static std::atomic<bool> g_scrollEnabled{ true };    // true = continuous scroll, false = stationary view + smooth playhead
+static std::atomic<bool> g_scrollEnabled{ true };    // true = continuous scroll available, false = stationary view + smooth playhead
+static std::atomic<bool> g_autoResumeOnCatchup{ false };     // true = auto-resume following when playhead catches up to anchor
+static std::atomic<bool> g_preserveZoomOnMidiOpen{ true };   // true = prevent REAPER from zooming out when opening a MIDI item in Project synced mode
 
 // High-precision clock & cached viewport state
 static LARGE_INTEGER g_qpcFreq{};
@@ -128,10 +137,22 @@ static int64_t g_actualScrollPx = 0;    // scroll position (px) REAPER actually 
 static int g_currentPlayheadX = -1;
 static int g_lastPaintedPlayheadX = -1;
 
-// Look-ahead panning: when the user moves the view away during playback we stop following
-// and wait for the playhead to "catch up" with the anchor before resuming the scroll.
-static bool g_followPaused = false;
+// Follow / free-roam panning state:
+// Playback starts detached (viewport stays where you are) unless "Jump to playhead and follow"
+// was invoked (e.g. in a composite Play + Follow action). Panning away detaches again.
+static bool g_followPaused = true;
+static bool g_followRequested = false;  // Latched by Jump/Toggle Follow action (handles composite Play + Follow)
 static double g_prevFreePlayheadPx = 0.0;
+
+// MIDI editor open-zoom preservation (for Project synced mode)
+static bool g_midiWasVisible = false;
+static void* g_lastObservedMidiTake = nullptr;
+static bool g_hasPreMidiArrView = false;
+static double g_preMidiArrStart = 0.0;
+static double g_preMidiArrEnd = 0.0;
+static LARGE_INTEGER g_midiOpenRestoreUntilQpc{};
+static double g_midiOpenRestoreStart = 0.0;
+static double g_midiOpenRestoreEnd = 0.0;
 
 // MIDI Editor smooth scrolling & playhead state
 enum class MidiTimebase
@@ -290,6 +311,8 @@ constexpr int IDC_SLIDER_ANCHOR = 2002;
 constexpr int IDC_CHECK_SCROLL = 2003;
 constexpr int IDC_BTN_RESET = 2004;
 constexpr int IDC_SLIDER_WIDTH = 2005;
+constexpr int IDC_CHECK_AUTORESUME = 2006;
+constexpr int IDC_CHECK_PRESERVE_MIDI_ZOOM = 2007;
 constexpr int OFFSET_MIN_MS = -150;
 constexpr int OFFSET_MAX_MS = 150;
 
@@ -326,6 +349,18 @@ static void LoadSettings()
         const int val = std::max(PLAYHEAD_WIDTH_MIN, std::min(PLAYHEAD_WIDTH_MAX, std::atoi(widthStr)));
         g_playheadWidth.store(val, std::memory_order_relaxed);
     }
+
+    const char* autoResumeStr = GetExtState("ReaperSmoothScroll", "AutoResumeOnCatchup");
+    if (autoResumeStr && autoResumeStr[0])
+    {
+        g_autoResumeOnCatchup.store(std::atoi(autoResumeStr) != 0, std::memory_order_relaxed);
+    }
+
+    const char* preserveZoomStr = GetExtState("ReaperSmoothScroll", "PreserveMidiOpenZoom");
+    if (preserveZoomStr && preserveZoomStr[0])
+    {
+        g_preserveZoomOnMidiOpen.store(std::atoi(preserveZoomStr) != 0, std::memory_order_relaxed);
+    }
 }
 
 static void SaveSettings()
@@ -346,6 +381,9 @@ static void SaveSettings()
 
     std::snprintf(buf, sizeof(buf), "%d", g_playheadWidth.load(std::memory_order_relaxed));
     SetExtState("ReaperSmoothScroll", "PlayheadWidth", buf, true);
+
+    SetExtState("ReaperSmoothScroll", "AutoResumeOnCatchup", g_autoResumeOnCatchup.load(std::memory_order_relaxed) ? "1" : "0", true);
+    SetExtState("ReaperSmoothScroll", "PreserveMidiOpenZoom", g_preserveZoomOnMidiOpen.load(std::memory_order_relaxed) ? "1" : "0", true);
 }
 
 static void CleanupDIB()
@@ -1571,18 +1609,11 @@ static void UpdateMidiEditor(double currentArrangeZoom, double frameDeltaMs, boo
 
     if (!wasSmooth)
     {
-        // Match arrange view: if playback starts with the playhead already visible left of anchor,
-        // let it glide to the anchor before scrolling starts.
-        g_midiFollowPaused = false;
-        if (g_scrollEnabled.load(std::memory_order_relaxed) && tb != MidiTimebase::ProjectSynced)
+        // Match arrange view's follow state (starts detached unless Jump/Follow action was invoked).
+        g_midiFollowPaused = g_followPaused;
+        if (tb != MidiTimebase::ProjectSynced)
         {
-            const double anchorPx = std::round(static_cast<double>(width) * g_anchorRatio.load(std::memory_order_relaxed));
-            const double startPx = playheadScrollPxD - static_cast<double>(si.nPos);
-            if (startPx >= 0.0 && startPx < anchorPx)
-            {
-                g_midiFollowPaused = true;
-                g_midiPrevFreePlayheadPx = startPx;
-            }
+            g_midiPrevFreePlayheadPx = playheadScrollPxD - static_cast<double>(si.nPos);
         }
     }
 
@@ -1621,7 +1652,7 @@ static void UpdateMidiEditor(double currentArrangeZoom, double frameDeltaMs, boo
             const bool ranOffRight = (g_midiPrevFreePlayheadPx >= 0.0 && g_midiPrevFreePlayheadPx < width) && (freePx >= width);
             g_midiPrevFreePlayheadPx = freePx;
 
-            if (caughtUp || ranOffRight)
+            if (g_autoResumeOnCatchup.load(std::memory_order_relaxed) && (caughtUp || ranOffRight))
             {
                 g_midiFollowPaused = false;
                 g_midiLastReqScrollPx = INT_MIN;
@@ -1816,6 +1847,110 @@ static void DumpMidiDiagnostics()
     ShowConsoleMsg(out.c_str());
 }
 
+// When opening a MIDI item (or switching takes) while in Project Synced timebase, REAPER
+// often zooms out massively to fit the entire MIDI item — yanking both the MIDI editor and
+// the arrange view out of your current zoom. This watches for that transition and restores
+// your pre-open arrange view span/position within a short 200 ms protection window.
+static void GuardMidiOpenZoom(bool isPlaying)
+{
+    if (!GetSet_ArrangeView2 || !MIDIEditor_GetActive)
+    {
+        return;
+    }
+
+    double curStart = 0.0;
+    double curEnd = 0.0;
+    GetSet_ArrangeView2(nullptr, false, 0, 0, &curStart, &curEnd);
+    const double curSpan = curEnd - curStart;
+
+    HWND midiHwnd = MIDIEditor_GetActive();
+    const bool midiVisible = midiHwnd && IsWindow(midiHwnd) && IsWindowVisible(midiHwnd);
+    void* curTake = (midiVisible && MIDIEditor_GetTake) ? MIDIEditor_GetTake(midiHwnd) : nullptr;
+
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+
+    if (!midiVisible)
+    {
+        g_midiWasVisible = false;
+        g_lastObservedMidiTake = nullptr;
+        g_midiOpenRestoreUntilQpc.QuadPart = 0;
+        if (curSpan > 0.0001)
+        {
+            g_preMidiArrStart = curStart;
+            g_preMidiArrEnd = curEnd;
+            g_hasPreMidiArrView = true;
+        }
+        return;
+    }
+
+    const bool justOpened = !g_midiWasVisible;
+    const bool takeSwitched = g_midiWasVisible && curTake && g_lastObservedMidiTake && (curTake != g_lastObservedMidiTake);
+    g_midiWasVisible = true;
+    g_lastObservedMidiTake = curTake;
+
+    if ((justOpened || takeSwitched) &&
+        g_preserveZoomOnMidiOpen.load(std::memory_order_relaxed) &&
+        g_hasPreMidiArrView &&
+        QueryMidiTimebase(midiHwnd) == MidiTimebase::ProjectSynced)
+    {
+        g_midiOpenRestoreStart = g_preMidiArrStart;
+        g_midiOpenRestoreEnd = g_preMidiArrEnd;
+        g_midiOpenRestoreUntilQpc.QuadPart = now.QuadPart + static_cast<LONGLONG>(0.200 * static_cast<double>(g_qpcFreq.QuadPart));
+    }
+
+    if (g_midiOpenRestoreUntilQpc.QuadPart != 0)
+    {
+        if (now.QuadPart > g_midiOpenRestoreUntilQpc.QuadPart)
+        {
+            g_midiOpenRestoreUntilQpc.QuadPart = 0;
+        }
+        else if (g_preserveZoomOnMidiOpen.load(std::memory_order_relaxed))
+        {
+            const double savedSpan = g_midiOpenRestoreEnd - g_midiOpenRestoreStart;
+            const bool spanJumped = savedSpan > 0.0001 && std::abs(curSpan - savedSpan) > (savedSpan * 0.02);
+            const bool posJumped = !isPlaying && savedSpan > 0.0001 && std::abs(curStart - g_midiOpenRestoreStart) > (savedSpan * 0.15);
+
+            if (spanJumped || posJumped)
+            {
+                double restoreS = g_midiOpenRestoreStart;
+                double restoreE = g_midiOpenRestoreEnd;
+
+                // If actively following during playback, preserve the zoom span centered on the playhead
+                if (isPlaying && g_wasPlaying && !g_followPaused && g_scrollEnabled.load(std::memory_order_relaxed))
+                {
+                    const double anchor = g_anchorRatio.load(std::memory_order_relaxed);
+                    restoreS = std::max(0.0, g_smoothPlayPos - savedSpan * anchor);
+                    restoreE = restoreS + savedSpan;
+                }
+
+                GetSet_ArrangeView2(nullptr, true, 0, 0, &restoreS, &restoreE);
+
+                double verifyS = restoreS;
+                double verifyE = restoreE;
+                GetSet_ArrangeView2(nullptr, false, 0, 0, &verifyS, &verifyE);
+                g_viewStart = verifyS;
+                g_cachedSpan = verifyE - verifyS;
+                if (GetHZoomLevel)
+                {
+                    g_cachedZoom = GetHZoomLevel();
+                }
+                g_lastScrollPx = -1;
+                g_midiNeedsRecalibrate = true;
+            }
+            return;
+        }
+    }
+
+    // Outside the restore window, keep tracking the user's current arrange view for future take switches
+    if (curSpan > 0.0001)
+    {
+        g_preMidiArrStart = curStart;
+        g_preMidiArrEnd = curEnd;
+        g_hasPreMidiArrView = true;
+    }
+}
+
 static void OnMainThreadVBlank()
 {
     if (!g_hwndMain || !GetPlayState || !GetPlayPosition || !GetSet_ArrangeView2 || !GetHZoomLevel)
@@ -1834,6 +1969,9 @@ static void OnMainThreadVBlank()
 
     const int playState = GetPlayState();
     const bool isPlaying = (playState & 1) != 0 && (playState & 2) == 0;
+
+    GuardMidiOpenZoom(isPlaying);
+
     if (!isPlaying)
     {
         if (g_wasPlaying)
@@ -1843,7 +1981,8 @@ static void OnMainThreadVBlank()
             g_lastScrollPx = -1;
             g_currentPlayheadX = -1;
             g_lastPaintedPlayheadX = -1;
-            g_followPaused = false;
+            g_followPaused = true;
+            g_followRequested = false;
             HWND prevMidiView = g_midiViewHwnd;
             StopMidiPlaybackState();
             SetNativePlayheadHidden(false);
@@ -1910,18 +2049,19 @@ static void OnMainThreadVBlank()
         g_cachedZoom = currentZoom;
         g_cachedWidth = width;
 
-        // If playback starts with the playhead already visible to the left of the anchor, let it
-        // glide to the anchor first (no jump), then start scrolling - same as a look-ahead catch-up.
-        g_followPaused = false;
-        if (g_scrollEnabled.load(std::memory_order_relaxed))
+        // Playback starts detached (viewport stays where you are) so plain Play never yanks
+        // your view away. Use the "SmoothScroll: Jump to playhead and follow" action (standalone
+        // or in a composite Play + Follow action) to snap to the playhead and engage following.
+        if (g_followRequested && g_scrollEnabled.load(std::memory_order_relaxed))
         {
-            const double anchorPx = std::round(static_cast<double>(width) * g_anchorRatio.load(std::memory_order_relaxed));
-            const double startPx = (g_smoothPlayPos - startTime) * currentZoom;
-            if (startPx >= 0.0 && startPx < anchorPx)
-            {
-                g_followPaused = true;
-                g_prevFreePlayheadPx = startPx;
-            }
+            g_followPaused = false;
+            g_followRequested = false;
+        }
+        else
+        {
+            g_followPaused = true;
+            g_followRequested = false;
+            g_prevFreePlayheadPx = (g_smoothPlayPos - startTime) * currentZoom;
         }
     }
 
@@ -2007,12 +2147,20 @@ static void OnMainThreadVBlank()
         const int64_t playheadTotalPx = static_cast<int64_t>(std::llround(g_smoothPlayPos * currentZoom));
         arrangePlayheadTotalPx = playheadTotalPx;
 
+        // Consume any follow request triggered mid-playback by Jump/Toggle Follow action
+        if (g_followRequested)
+        {
+            g_followRequested = false;
+            g_followPaused = false;
+            g_lastScrollPx = -1;
+        }
+
         // Read REAPER's current view so we can tell if the user has panned it themselves
         double curStart = 0.0;
         double curEnd = 0.0;
         GetSet_ArrangeView2(nullptr, false, 0, 0, &curStart, &curEnd);
 
-        if (!g_followPaused && std::abs(curStart - g_viewStart) * currentZoom > 0.5)
+        if (!g_followPaused && g_lastScrollPx != -1 && std::abs(curStart - g_viewStart) * currentZoom > 0.5)
         {
             // View moved without us (scroll wheel, scrollbar, hand-drag, etc.) -> stop following
             g_followPaused = true;
@@ -2030,13 +2178,13 @@ static void OnMainThreadVBlank()
             const double freePx = (g_smoothPlayPos - curStart) * currentZoom;
             g_currentPlayheadX = static_cast<int>(std::round(freePx));
 
-            // Resume when the playhead catches up with the anchor (user looked ahead), or when it
-            // runs off the right edge after having been visible (user looked behind).
+            // Optional catch-up: resume when the playhead catches up with the anchor (user looked ahead),
+            // or when it runs off the right edge after having been visible (user looked behind).
             const bool caughtUp = (g_prevFreePlayheadPx < anchorPx) && (freePx >= anchorPx);
             const bool ranOffRight = (g_prevFreePlayheadPx >= 0.0 && g_prevFreePlayheadPx < width) && (freePx >= width);
             g_prevFreePlayheadPx = freePx;
 
-            if (caughtUp || ranOffRight)
+            if (g_autoResumeOnCatchup.load(std::memory_order_relaxed) && (caughtUp || ranOffRight))
             {
                 g_followPaused = false;
                 g_lastScrollPx = -1;
@@ -2257,16 +2405,34 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             g_midiLastReqScrollPx = INT_MIN;
             SaveSettings();
         }
+        else if (id == IDC_CHECK_AUTORESUME)
+        {
+            const bool checked = (SendMessageW(g_autoResumeCheckbox, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            g_autoResumeOnCatchup.store(checked, std::memory_order_relaxed);
+            SaveSettings();
+        }
+        else if (id == IDC_CHECK_PRESERVE_MIDI_ZOOM)
+        {
+            const bool checked = (SendMessageW(g_preserveMidiZoomCheckbox, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            g_preserveZoomOnMidiOpen.store(checked, std::memory_order_relaxed);
+            SaveSettings();
+        }
         else if (id == IDC_BTN_RESET)
         {
             g_visualOffsetMs.store(0.0, std::memory_order_relaxed);
             g_anchorRatio.store(0.50, std::memory_order_relaxed);
             g_playheadWidth.store(2, std::memory_order_relaxed);
+            g_scrollEnabled.store(true, std::memory_order_relaxed);
+            g_autoResumeOnCatchup.store(false, std::memory_order_relaxed);
+            g_preserveZoomOnMidiOpen.store(true, std::memory_order_relaxed);
             g_lastScrollPx = -1;
             g_midiLastReqScrollPx = INT_MIN;
             SendMessageW(g_offsetSlider, TBM_SETPOS, TRUE, 0 - OFFSET_MIN_MS);
             SendMessageW(g_anchorSlider, TBM_SETPOS, TRUE, 50);
             SendMessageW(g_widthSlider, TBM_SETPOS, TRUE, 2);
+            SendMessageW(g_scrollCheckbox, BM_SETCHECK, BST_CHECKED, 0);
+            SendMessageW(g_autoResumeCheckbox, BM_SETCHECK, BST_UNCHECKED, 0);
+            SendMessageW(g_preserveMidiZoomCheckbox, BM_SETCHECK, BST_CHECKED, 0);
             UpdateSettingsLabels();
             SaveSettings();
         }
@@ -2286,6 +2452,8 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         g_widthSlider = nullptr;
         g_widthLabel = nullptr;
         g_scrollCheckbox = nullptr;
+        g_autoResumeCheckbox = nullptr;
+        g_preserveMidiZoomCheckbox = nullptr;
         return 0;
     }
 
@@ -2318,7 +2486,7 @@ static void OpenSettingsWindow()
     int winX = 200;
     int winY = 200;
     const int winW = 430;
-    const int winH = 294;
+    const int winH = 368;
     if (g_hwndMain && IsWindow(g_hwndMain))
     {
         RECT mainRc{};
@@ -2371,11 +2539,19 @@ static void OpenSettingsWindow()
     SendMessageW(g_widthSlider, TBM_SETTICFREQ, 1, 0);
     SendMessageW(g_widthSlider, TBM_SETPOS, TRUE, g_playheadWidth.load(std::memory_order_relaxed));
 
-    g_scrollCheckbox = CreateWindowExW(0, L"BUTTON", L"Enable continuous smooth scrolling during playback", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 16, 208, 280, 24, g_settingsHwnd, reinterpret_cast<HMENU>(IDC_CHECK_SCROLL), g_hInst, nullptr);
+    g_scrollCheckbox = CreateWindowExW(0, L"BUTTON", L"Enable continuous smooth scrolling during playback", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 16, 206, 390, 24, g_settingsHwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHECK_SCROLL)), g_hInst, nullptr);
     SendMessageW(g_scrollCheckbox, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
     SendMessageW(g_scrollCheckbox, BM_SETCHECK, g_scrollEnabled.load(std::memory_order_relaxed) ? BST_CHECKED : BST_UNCHECKED, 0);
 
-    HWND hResetBtn = CreateWindowExW(0, L"BUTTON", L"Reset defaults", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 306, 208, 96, 24, g_settingsHwnd, reinterpret_cast<HMENU>(IDC_BTN_RESET), g_hInst, nullptr);
+    g_autoResumeCheckbox = CreateWindowExW(0, L"BUTTON", L"Auto-resume following when playhead catches up to anchor", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 16, 234, 390, 24, g_settingsHwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHECK_AUTORESUME)), g_hInst, nullptr);
+    SendMessageW(g_autoResumeCheckbox, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
+    SendMessageW(g_autoResumeCheckbox, BM_SETCHECK, g_autoResumeOnCatchup.load(std::memory_order_relaxed) ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    g_preserveMidiZoomCheckbox = CreateWindowExW(0, L"BUTTON", L"Preserve zoom when opening MIDI editor (Project synced)", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 16, 262, 390, 24, g_settingsHwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHECK_PRESERVE_MIDI_ZOOM)), g_hInst, nullptr);
+    SendMessageW(g_preserveMidiZoomCheckbox, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
+    SendMessageW(g_preserveMidiZoomCheckbox, BM_SETCHECK, g_preserveZoomOnMidiOpen.load(std::memory_order_relaxed) ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    HWND hResetBtn = CreateWindowExW(0, L"BUTTON", L"Reset defaults", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 306, 294, 96, 24, g_settingsHwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_RESET)), g_hInst, nullptr);
     SendMessageW(hResetBtn, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
 
     UpdateSettingsLabels();
@@ -2384,14 +2560,80 @@ static void OpenSettingsWindow()
     SetForegroundWindow(g_settingsHwnd);
 }
 
+static void TriggerJumpToPlayheadAndFollow()
+{
+    const int playState = GetPlayState ? GetPlayState() : 0;
+    const bool isPlaying = (playState & 1) != 0 && (playState & 2) == 0;
+    if (!isPlaying)
+    {
+        // Do nothing when stopped (so composite "Play/stop + Jump to playhead and follow"
+        // doesn't jump the view or leave a stale latch when stopping playback).
+        g_followRequested = false;
+        return;
+    }
+
+    if (!g_scrollEnabled.load(std::memory_order_relaxed))
+    {
+        g_scrollEnabled.store(true, std::memory_order_relaxed);
+        if (g_scrollCheckbox && IsWindow(g_scrollCheckbox))
+        {
+            SendMessageW(g_scrollCheckbox, BM_SETCHECK, BST_CHECKED, 0);
+        }
+        SaveSettings();
+    }
+
+    g_followRequested = true;
+    g_followPaused = false;
+    g_midiFollowPaused = false;
+    g_lastScrollPx = -1;
+    g_midiLastReqScrollPx = INT_MIN;
+    g_midiLastActualScrollPx = INT_MIN;
+}
+
+static void TriggerToggleFollowPlayhead()
+{
+    const int playState = GetPlayState ? GetPlayState() : 0;
+    const bool isPlaying = (playState & 1) != 0 && (playState & 2) == 0;
+    if (!isPlaying)
+    {
+        g_followRequested = false;
+        return;
+    }
+
+    if (g_wasPlaying && !g_followPaused && g_scrollEnabled.load(std::memory_order_relaxed))
+    {
+        g_followRequested = false;
+        g_followPaused = true;
+        g_midiFollowPaused = true;
+    }
+    else
+    {
+        TriggerJumpToPlayheadAndFollow();
+    }
+}
+
 static bool HandlePluginCommand(int command)
 {
-    if (command != 0 && command == g_cmdOpenSettings)
+    if (command == 0)
+    {
+        return false;
+    }
+    if (command == g_cmdOpenSettings || command == g_cmdMidiOpenSettings)
     {
         OpenSettingsWindow();
         return true;
     }
-    if (command != 0 && command == g_cmdToggleScroll)
+    if (command == g_cmdJumpFollow || command == g_cmdMidiJumpFollow)
+    {
+        TriggerJumpToPlayheadAndFollow();
+        return true;
+    }
+    if (command == g_cmdToggleFollow || command == g_cmdMidiToggleFollow)
+    {
+        TriggerToggleFollowPlayhead();
+        return true;
+    }
+    if (command == g_cmdToggleScroll)
     {
         const bool next = !g_scrollEnabled.load(std::memory_order_relaxed);
         g_scrollEnabled.store(next, std::memory_order_relaxed);
@@ -2404,7 +2646,7 @@ static bool HandlePluginCommand(int command)
         SaveSettings();
         return true;
     }
-    if (command != 0 && command == g_cmdMidiDiagnostics)
+    if (command == g_cmdMidiDiagnostics)
     {
         DumpMidiDiagnostics();
         return true;
@@ -2424,9 +2666,17 @@ static bool HookCommandProc2(KbdSectionInfo* sec, int command, int val, int val2
 
 static int ToggleActionCallback(int command_id)
 {
-    if (command_id != 0 && command_id == g_cmdToggleScroll)
+    if (command_id == 0)
+    {
+        return -1;
+    }
+    if (command_id == g_cmdToggleScroll)
     {
         return g_scrollEnabled.load(std::memory_order_relaxed) ? 1 : 0;
+    }
+    if (command_id == g_cmdToggleFollow || command_id == g_cmdMidiToggleFollow)
+    {
+        return (g_wasPlaying && !g_followPaused && g_scrollEnabled.load(std::memory_order_relaxed)) ? 1 : 0;
     }
     return -1;
 }
@@ -2461,6 +2711,14 @@ static void InsertIntoExtensionsMenu()
                 if (hExtMenu)
                 {
                     AppendMenuW(hExtMenu, MF_STRING, static_cast<UINT_PTR>(g_cmdOpenSettings), L"SmoothScroll Live Settings...");
+                    if (g_cmdJumpFollow)
+                    {
+                        AppendMenuW(hExtMenu, MF_STRING, static_cast<UINT_PTR>(g_cmdJumpFollow), L"SmoothScroll: Jump to Playhead and Follow");
+                    }
+                    if (g_cmdToggleFollow)
+                    {
+                        AppendMenuW(hExtMenu, MF_STRING, static_cast<UINT_PTR>(g_cmdToggleFollow), L"SmoothScroll: Toggle Follow Playhead");
+                    }
                     if (g_cmdToggleScroll)
                     {
                         AppendMenuW(hExtMenu, MF_STRING, static_cast<UINT_PTR>(g_cmdToggleScroll), L"SmoothScroll: Toggle Continuous Scroll");
@@ -2586,10 +2844,20 @@ extern "C" __declspec(dllexport) int ReaperPluginEntry(HINSTANCE hInstance, reap
     {
         static custom_action_register_t actSettings{ 0, "SMOOTHSCROLL_SETTINGS", "SmoothScroll: Open live settings window...", nullptr };
         static custom_action_register_t actToggle{ 0, "SMOOTHSCROLL_TOGGLE_SCROLL", "SmoothScroll: Toggle smooth continuous scrolling", nullptr };
+        static custom_action_register_t actJumpFollow{ 0, "SMOOTHSCROLL_JUMP_FOLLOW", "SmoothScroll: Jump to playhead and follow", nullptr };
+        static custom_action_register_t actToggleFollow{ 0, "SMOOTHSCROLL_TOGGLE_FOLLOW", "SmoothScroll: Toggle follow playhead", nullptr };
         static custom_action_register_t actMidiDiag{ 0, "SMOOTHSCROLL_MIDI_DIAG", "SmoothScroll: MIDI Editor Diagnostics (Console)", nullptr };
+        static custom_action_register_t actMidiJumpFollow{ MIDI_SECTION_ID, "SMOOTHSCROLL_MIDI_JUMP_FOLLOW", "SmoothScroll: Jump to playhead and follow", nullptr };
+        static custom_action_register_t actMidiToggleFollow{ MIDI_SECTION_ID, "SMOOTHSCROLL_MIDI_TOGGLE_FOLLOW", "SmoothScroll: Toggle follow playhead", nullptr };
+        static custom_action_register_t actMidiSettings{ MIDI_SECTION_ID, "SMOOTHSCROLL_MIDI_SETTINGS", "SmoothScroll: Open live settings window...", nullptr };
         g_cmdOpenSettings = rec->Register("custom_action", &actSettings);
         g_cmdToggleScroll = rec->Register("custom_action", &actToggle);
+        g_cmdJumpFollow = rec->Register("custom_action", &actJumpFollow);
+        g_cmdToggleFollow = rec->Register("custom_action", &actToggleFollow);
         g_cmdMidiDiagnostics = rec->Register("custom_action", &actMidiDiag);
+        g_cmdMidiJumpFollow = rec->Register("custom_action", &actMidiJumpFollow);
+        g_cmdMidiToggleFollow = rec->Register("custom_action", &actMidiToggleFollow);
+        g_cmdMidiOpenSettings = rec->Register("custom_action", &actMidiSettings);
         rec->Register("hookcommand", reinterpret_cast<void*>(&HookCommandProc));
         rec->Register("hookcommand2", reinterpret_cast<void*>(&HookCommandProc2));
         rec->Register("toggleaction", reinterpret_cast<void*>(&ToggleActionCallback));
