@@ -169,6 +169,9 @@ static bool g_midiNeedsRecalibrate = false;
 static bool g_midiInSelfScroll = false;
 static HWND g_midiCachedEditorHwnd = nullptr;
 static HWND g_midiViewHwnd = nullptr;
+static HWND g_midiPianoHwnd = nullptr;
+static int g_midiRulerTopPx = 0;
+static bool g_midiRulerTopNeedsDetect = true;
 static void* g_midiCachedTake = nullptr;
 static MidiTimebase g_midiCachedTimebase = MidiTimebase::ProjectBeats;
 static int g_midiCachedWidth = 0;
@@ -648,13 +651,152 @@ static bool IsClientOriginAligned(HDC hdcDest, HWND targetHwnd)
     return true;
 }
 
+static int ColorManhattanDist(COLORREF a, COLORREF b)
+{
+    return std::abs(static_cast<int>(GetRValue(a)) - static_cast<int>(GetRValue(b))) +
+           std::abs(static_cast<int>(GetGValue(a)) - static_cast<int>(GetGValue(b))) +
+           std::abs(static_cast<int>(GetBValue(a)) - static_cast<int>(GetBValue(b)));
+}
+
+// Detects the exact pixel Y where the MIDI editor ruler ends and the piano roll grid starts by
+// scanning the right side of midipianoview (blank ruler header above -> white piano keys below).
+// Automatically adapts to theme, DPI scaling, and optional region/marker lanes in the MIDI ruler.
+static int DetectMidiRulerHeightFromDC(HDC hdc, int srcX, int srcY, int w, int h)
+{
+    if (!hdc || w < 24 || h < 120)
+    {
+        return -1;
+    }
+
+    const int xs[3] = { srcX + w - 4, srcX + w - 8, srcX + w - 16 };
+    COLORREF hdr[3]{};
+    for (int k = 0; k < 3; ++k)
+    {
+        hdr[k] = GetPixel(hdc, xs[k], srcY + 6);
+        if (hdr[k] == CLR_INVALID)
+        {
+            return -1;
+        }
+    }
+
+    auto rowDiffersFromHeader = [&](int y) -> bool
+    {
+        int hits = 0;
+        for (int k = 0; k < 3; ++k)
+        {
+            const COLORREF c = GetPixel(hdc, xs[k], srcY + y);
+            if (c != CLR_INVALID && ColorManhattanDist(c, hdr[k]) >= 45)
+            {
+                ++hits;
+            }
+        }
+        return hits >= 2;
+    };
+
+    const int maxY = std::min(220, h - 10);
+    for (int y = 24; y <= maxY; ++y)
+    {
+        if (!rowDiffersFromHeader(y))
+        {
+            continue;
+        }
+
+        // Require sustained change over the next 8 rows so a 1px ruler lane border never false-triggers
+        int sustained = 1;
+        for (int dy = 1; dy < 8; ++dy)
+        {
+            if (rowDiffersFromHeader(y + dy))
+            {
+                ++sustained;
+            }
+        }
+        if (sustained >= 6)
+        {
+            return y;
+        }
+    }
+
+    return -1;
+}
+
+static int FallbackMidiRulerHeightPx(HWND midiview)
+{
+    int dpi = 96;
+    if (midiview)
+    {
+        HDC hdc = GetDC(midiview);
+        if (hdc)
+        {
+            dpi = GetDeviceCaps(hdc, LOGPIXELSY);
+            ReleaseDC(midiview, hdc);
+        }
+    }
+    return static_cast<int>(std::round(64.0 * static_cast<double>(dpi) / 96.0));
+}
+
+static void RefreshMidiRulerHeight(HWND midiHwnd, HWND midiview)
+{
+    HWND pianoHwnd = (midiHwnd && IsWindow(midiHwnd)) ? GetDlgItem(midiHwnd, 1003) : nullptr;
+    if (pianoHwnd != g_midiPianoHwnd)
+    {
+        g_midiPianoHwnd = pianoHwnd;
+        g_midiRulerTopPx = 0;
+        g_midiRulerTopNeedsDetect = true;
+    }
+
+    if (!g_midiRulerTopNeedsDetect && g_midiRulerTopPx > 0)
+    {
+        return;
+    }
+
+    if (pianoHwnd && IsWindow(pianoHwnd) && IsWindowVisible(pianoHwnd))
+    {
+        RECT prc{};
+        GetClientRect(pianoHwnd, &prc);
+        HDC hdc = GetDC(pianoHwnd);
+        if (hdc)
+        {
+            const int detected = DetectMidiRulerHeightFromDC(hdc, 0, 0, prc.right - prc.left, prc.bottom - prc.top);
+            ReleaseDC(pianoHwnd, hdc);
+            if (detected > 0)
+            {
+                g_midiRulerTopPx = detected;
+                g_midiRulerTopNeedsDetect = false;
+                return;
+            }
+        }
+    }
+
+    if (g_midiRulerTopPx <= 0)
+    {
+        g_midiRulerTopPx = FallbackMidiRulerHeightPx(midiview);
+    }
+}
+
 static BOOL WINAPI Hooked_BitBlt(HDC hdcDest, int x, int y, int cx, int cy, HDC hdcSrc, int xSrc, int ySrc, DWORD rop)
 {
     // Cheap rejects first: only while playing, plain copies from off-screen memory DCs
-    if (g_wasPlaying && hdcDest && hdcSrc && rop == SRCCOPY && cx > 0 && cy > 0 &&
+    if (hdcDest && hdcSrc && rop == SRCCOPY && cx > 0 && cy > 0 &&
         GetObjectType(hdcSrc) == OBJ_MEMDC)
     {
         HWND dstWnd = WindowFromDC(hdcDest);
+
+        // One-shot unobstructed ruler-height detection whenever midipianoview paints
+        if (dstWnd && g_midiRulerTopNeedsDetect && dstWnd == g_midiPianoHwnd && y == 0 && cy >= 140 && cx >= 32)
+        {
+            const int detected = DetectMidiRulerHeightFromDC(hdcSrc, xSrc, ySrc, cx, cy);
+            if (detected > 0)
+            {
+                g_midiRulerTopPx = detected;
+                g_midiRulerTopNeedsDetect = false;
+            }
+        }
+
+        if (!g_wasPlaying)
+        {
+            return Real_BitBlt(hdcDest, x, y, cx, cy, hdcSrc, xSrc, ySrc, rop);
+        }
+
         HWND targetHwnd = nullptr;
         int playheadX = -1;
 
@@ -677,9 +819,14 @@ static BOOL WINAPI Hooked_BitBlt(HDC hdcDest, int x, int y, int cx, int cy, HDC 
         {
             // Clip to the client area: REAPER's themed scrollbars live in the non-client area below/right
             // of the canvas but are blitted through a DC with the same origin, so without this the
-            // playhead would be painted over the horizontal scrollbar.
+            // playhead would be painted over the horizontal scrollbar. For midiview, also clip below
+            // the top MIDI ruler/barline-label area so the playhead starts cleanly at the grid.
             RECT client{};
             GetClientRect(targetHwnd, &client);
+            if (targetHwnd == g_midiViewHwnd && g_midiRulerTopPx > 0)
+            {
+                client.top = std::min<LONG>(client.bottom, g_midiRulerTopPx);
+            }
 
             const int stripL = std::max({ playheadX, x, static_cast<int>(client.left) });
             const int stripR = std::min({ playheadX + phWidth, x + cx, static_cast<int>(client.right) });
@@ -935,11 +1082,17 @@ static LRESULT CALLBACK MidiEditorSubclassProc(HWND hwnd, UINT uMsg, WPARAM wPar
         if (hwnd == g_midiViewHwnd)
         {
             g_midiViewHwnd = nullptr;
+            g_midiPianoHwnd = nullptr;
+            g_midiRulerTopPx = 0;
+            g_midiRulerTopNeedsDetect = true;
             ResetMidiSmoothState();
         }
         if (hwnd == g_midiCachedEditorHwnd)
         {
             g_midiCachedEditorHwnd = nullptr;
+            g_midiPianoHwnd = nullptr;
+            g_midiRulerTopPx = 0;
+            g_midiRulerTopNeedsDetect = true;
             ResetMidiSmoothState();
         }
         return DefSubclassProc(hwnd, uMsg, wParam, lParam);
@@ -1032,6 +1185,9 @@ static void RestoreMidiEditorSubclasses()
     g_subclassedMidiHwnds.clear();
     g_lastSeenMidiEditor = nullptr;
     g_midiViewHwnd = nullptr;
+    g_midiPianoHwnd = nullptr;
+    g_midiRulerTopPx = 0;
+    g_midiRulerTopNeedsDetect = true;
     g_midiCachedEditorHwnd = nullptr;
     ResetMidiSmoothState();
 }
@@ -1382,6 +1538,7 @@ static bool CalibrateMidiView(HWND midiHwnd, HWND midiview, void* take, MidiTime
         ++g_midiCalCount;
         RecordMidiCalTrace(0, si.nPos, si.nPos, -1, si.nMax);
         EnsureWindowModuleBitBltHooked(midiview);
+        RefreshMidiRulerHeight(midiHwnd, midiview);
         return true;
     }
 
@@ -1430,6 +1587,7 @@ static bool CalibrateMidiView(HWND midiHwnd, HWND midiview, void* take, MidiTime
     RecordMidiCalTrace(static_cast<int>(std::llround(g_midiOriginOffsetPx)), si.nPos, si.nPos, -1, si.nMax);
 
     EnsureWindowModuleBitBltHooked(midiview);
+    RefreshMidiRulerHeight(midiHwnd, midiview);
     return true;
 }
 
@@ -1800,10 +1958,10 @@ static void DumpMidiDiagnostics()
         playPos, ppqPos, qnPos, arrZoom);
     out += buf;
 
-    std::snprintf(buf, sizeof(buf), "state: smooth=%d cal=%d calCount=%u tb=%d pxPerCoord=%.6f originOff=%.2f playheadX=%d followPaused=%d\n",
+    std::snprintf(buf, sizeof(buf), "state: smooth=%d cal=%d calCount=%u tb=%d pxPerCoord=%.6f originOff=%.2f playheadX=%d rulerTop=%d followPaused=%d\n",
         static_cast<int>(g_midiActiveSmooth), static_cast<int>(g_midiCalibrated), g_midiCalCount,
         static_cast<int>(g_midiCachedTimebase), g_midiPxPerCoord, g_midiOriginOffsetPx,
-        g_midiPlayheadX, static_cast<int>(g_midiFollowPaused));
+        g_midiPlayheadX, g_midiRulerTopPx, static_cast<int>(g_midiFollowPaused));
     out += buf;
 
     std::snprintf(buf, sizeof(buf), "counters: arrZoomChanges=%u arrRetries=%u midiCal=%u midiRetries=%u midiBitBltSeen=%llu drawn=%llu\n",
