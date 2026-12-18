@@ -2516,10 +2516,66 @@ static void UpdateSettingsLabels()
     }
 }
 
+static HBRUSH g_settingsDarkBrush = nullptr;
+static bool g_settingsIsDark = false;
+static constexpr COLORREF SS_DARK_BG = RGB(43, 43, 43);
+static constexpr COLORREF SS_DARK_TEXT = RGB(238, 238, 238);
+
+static bool DetectSettingsDarkMode()
+{
+    DWORD val = 1;
+    DWORD sz = sizeof(val);
+    if (RegGetValueW(HKEY_CURRENT_USER,
+                     L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &val, &sz) == ERROR_SUCCESS)
+    {
+        return val == 0;
+    }
+    return false;
+}
+
+static void ApplyDarkThemeToControl(HWND ctrl)
+{
+    if (!ctrl || !g_settingsIsDark) return;
+    using SetWindowTheme_t = HRESULT(WINAPI*)(HWND, LPCWSTR, LPCWSTR);
+    static SetWindowTheme_t fnSetWindowTheme = []() -> SetWindowTheme_t
+    {
+        HMODULE h = GetModuleHandleW(L"uxtheme.dll");
+        if (!h) h = LoadLibraryW(L"uxtheme.dll");
+        return h ? reinterpret_cast<SetWindowTheme_t>(GetProcAddress(h, "SetWindowTheme")) : nullptr;
+    }();
+    if (fnSetWindowTheme)
+    {
+        fnSetWindowTheme(ctrl, L"DarkMode_Explorer", nullptr);
+    }
+}
+
 static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     switch (msg)
     {
+    case WM_ERASEBKGND:
+        if (g_settingsIsDark && g_settingsDarkBrush)
+        {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            FillRect(reinterpret_cast<HDC>(wParam), &rc, g_settingsDarkBrush);
+            return 1;
+        }
+        break;
+
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN:
+    case WM_CTLCOLORDLG:
+        if (g_settingsIsDark && g_settingsDarkBrush)
+        {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(hdc, SS_DARK_TEXT);
+            SetBkColor(hdc, SS_DARK_BG);
+            return reinterpret_cast<LRESULT>(g_settingsDarkBrush);
+        }
+        break;
+
     case WM_HSCROLL:
     {
         HWND ctrl = reinterpret_cast<HWND>(lParam);
@@ -2602,6 +2658,11 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         return 0;
 
     case WM_DESTROY:
+        if (g_settingsDarkBrush)
+        {
+            DeleteObject(g_settingsDarkBrush);
+            g_settingsDarkBrush = nullptr;
+        }
         g_settingsHwnd = nullptr;
         g_offsetSlider = nullptr;
         g_offsetLabel = nullptr;
@@ -2659,7 +2720,7 @@ static void OpenSettingsWindow()
         WS_EX_TOPMOST,
         L"ReaperSmoothScrollSettingsWnd",
         L"SmoothScroll Live Settings",
-        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
         winX, winY, winW, winH,
         g_hwndMain, nullptr, g_hInst, nullptr
     );
@@ -2669,12 +2730,27 @@ static void OpenSettingsWindow()
         return;
     }
 
+    g_settingsIsDark = DetectSettingsDarkMode();
+    if (g_settingsIsDark)
+    {
+        if (!g_settingsDarkBrush)
+        {
+            g_settingsDarkBrush = CreateSolidBrush(SS_DARK_BG);
+        }
+        BOOL useDark = TRUE;
+        if (FAILED(DwmSetWindowAttribute(g_settingsHwnd, 20, &useDark, sizeof(useDark))))
+        {
+            DwmSetWindowAttribute(g_settingsHwnd, 19, &useDark, sizeof(useDark));
+        }
+    }
+
     HFONT hFont = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
 
     g_offsetLabel = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE, 16, 14, 390, 20, g_settingsHwnd, nullptr, g_hInst, nullptr);
     SendMessageW(g_offsetLabel, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
 
     g_offsetSlider = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | TBS_AUTOTICKS, 12, 36, 394, 32, g_settingsHwnd, reinterpret_cast<HMENU>(IDC_SLIDER_OFFSET), g_hInst, nullptr);
+    ApplyDarkThemeToControl(g_offsetSlider);
     SendMessageW(g_offsetSlider, TBM_SETRANGE, TRUE, MAKELONG(0, OFFSET_MAX_MS - OFFSET_MIN_MS));
     SendMessageW(g_offsetSlider, TBM_SETTICFREQ, 25, 0);
     const int curOffsetPos = static_cast<int>(std::round(g_visualOffsetMs.load(std::memory_order_relaxed))) - OFFSET_MIN_MS;
@@ -2684,6 +2760,7 @@ static void OpenSettingsWindow()
     SendMessageW(g_anchorLabel, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
 
     g_anchorSlider = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | TBS_AUTOTICKS, 12, 100, 394, 32, g_settingsHwnd, reinterpret_cast<HMENU>(IDC_SLIDER_ANCHOR), g_hInst, nullptr);
+    ApplyDarkThemeToControl(g_anchorSlider);
     SendMessageW(g_anchorSlider, TBM_SETRANGE, TRUE, MAKELONG(10, 90));
     SendMessageW(g_anchorSlider, TBM_SETTICFREQ, 10, 0);
     const int curAnchorPct = static_cast<int>(std::round(g_anchorRatio.load(std::memory_order_relaxed) * 100.0));
@@ -2693,23 +2770,28 @@ static void OpenSettingsWindow()
     SendMessageW(g_widthLabel, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
 
     g_widthSlider = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | TBS_AUTOTICKS, 12, 164, 394, 32, g_settingsHwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SLIDER_WIDTH)), g_hInst, nullptr);
+    ApplyDarkThemeToControl(g_widthSlider);
     SendMessageW(g_widthSlider, TBM_SETRANGE, TRUE, MAKELONG(PLAYHEAD_WIDTH_MIN, PLAYHEAD_WIDTH_MAX));
     SendMessageW(g_widthSlider, TBM_SETTICFREQ, 1, 0);
     SendMessageW(g_widthSlider, TBM_SETPOS, TRUE, g_playheadWidth.load(std::memory_order_relaxed));
 
     g_scrollCheckbox = CreateWindowExW(0, L"BUTTON", L"Enable continuous smooth scrolling during playback", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 16, 206, 390, 24, g_settingsHwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHECK_SCROLL)), g_hInst, nullptr);
+    ApplyDarkThemeToControl(g_scrollCheckbox);
     SendMessageW(g_scrollCheckbox, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
     SendMessageW(g_scrollCheckbox, BM_SETCHECK, g_scrollEnabled.load(std::memory_order_relaxed) ? BST_CHECKED : BST_UNCHECKED, 0);
 
     g_autoResumeCheckbox = CreateWindowExW(0, L"BUTTON", L"Auto-resume following when playhead catches up to anchor", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 16, 234, 390, 24, g_settingsHwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHECK_AUTORESUME)), g_hInst, nullptr);
+    ApplyDarkThemeToControl(g_autoResumeCheckbox);
     SendMessageW(g_autoResumeCheckbox, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
     SendMessageW(g_autoResumeCheckbox, BM_SETCHECK, g_autoResumeOnCatchup.load(std::memory_order_relaxed) ? BST_CHECKED : BST_UNCHECKED, 0);
 
     g_preserveMidiZoomCheckbox = CreateWindowExW(0, L"BUTTON", L"Preserve zoom when opening MIDI editor (Project synced)", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 16, 262, 390, 24, g_settingsHwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHECK_PRESERVE_MIDI_ZOOM)), g_hInst, nullptr);
+    ApplyDarkThemeToControl(g_preserveMidiZoomCheckbox);
     SendMessageW(g_preserveMidiZoomCheckbox, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
     SendMessageW(g_preserveMidiZoomCheckbox, BM_SETCHECK, g_preserveZoomOnMidiOpen.load(std::memory_order_relaxed) ? BST_CHECKED : BST_UNCHECKED, 0);
 
     HWND hResetBtn = CreateWindowExW(0, L"BUTTON", L"Reset defaults", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 306, 294, 96, 24, g_settingsHwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_RESET)), g_hInst, nullptr);
+    ApplyDarkThemeToControl(hResetBtn);
     SendMessageW(hResetBtn, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
 
     UpdateSettingsLabels();
